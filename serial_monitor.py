@@ -7,19 +7,60 @@
 import sys
 import json
 import os
+from pathlib import Path
+
+from updater import (
+    DEFAULT_REPOSITORY,
+    ReleaseInfo,
+    UpdateError,
+    download_release,
+    github_releases,
+    handle_self_update_args,
+    launch_self_update,
+    update_available,
+)
+
+update_result = handle_self_update_args(sys.argv)
+if update_result is not None:
+    raise SystemExit(update_result)
+
+ASSETS = os.path.dirname(os.path.abspath(__file__))
+HOST_VERSION = "3.3"
+HOST_RELEASE_DATE = "2026-12-28"
+SETTINGS = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "LiHua", "SmartControl") if getattr(sys, "frozen", False) else ""
+if SETTINGS:
+    os.makedirs(SETTINGS, exist_ok=True)
+
+# 修复 Qt 平台插件路径问题
+if hasattr(sys, 'frozen'):
+    # 打包后的程序
+    os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = os.path.join(sys._MEIPASS, 'PyQt5', 'Qt5', 'plugins', 'platforms')
+else:
+    # 开发环境
+    import PyQt5
+    pyqt5_path = os.path.dirname(PyQt5.__file__)
+    plugin_path = os.path.join(pyqt5_path, 'Qt5', 'plugins')
+    os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = plugin_path
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+from bisect import bisect_left, bisect_right
 from collections import deque
+from binascii import crc_hqx
+from threading import Lock
 import struct
+import tempfile
+import numpy as np
 
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                              QHBoxLayout, QGroupBox, QLabel, QComboBox, QPushButton,
                              QTextEdit, QLineEdit, QCheckBox, QFileDialog, QSpinBox,
                              QMessageBox, QGridLayout, QTabWidget, QScrollArea, QDialog,
                              QDialogButtonBox, QDoubleSpinBox, QSplitter, QDockWidget, QMenuBar, QMenu, QAction,
-                             QSizePolicy, QListWidget, QSplashScreen, QProgressBar)
+                             QSizePolicy, QListWidget, QSplashScreen, QProgressBar, QTableWidget, QTableWidgetItem,
+                             QHeaderView, QProgressDialog)
 from PyQt5.QtCore import QTimer, QThread, pyqtSignal, Qt
-from PyQt5.QtGui import QFont, QTextCursor, QPixmap, QPainter, QColor, QLinearGradient
+from PyQt5.QtGui import QFont, QTextCursor, QPixmap, QPainter, QColor, QLinearGradient, QDesktopServices
+from PyQt5.QtCore import QUrl
 
 import serial
 import serial.tools.list_ports
@@ -35,6 +76,53 @@ from matplotlib.figure import Figure
 import pandas as pd
 
 
+class UpdateCheckThread(QThread):
+    checked = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, current_version, parent=None):
+        super().__init__(parent)
+        self.current_version = current_version
+
+    def run(self):
+        try:
+            release = github_releases(DEFAULT_REPOSITORY)
+            self.checked.emit(
+                release if update_available(self.current_version, release) else None
+            )
+        except UpdateError as error:
+            self.failed.emit(str(error))
+
+
+class UpdateDownloadThread(QThread):
+    progress = pyqtSignal(int, int)
+    downloaded = pyqtSignal(object, str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, release, parent=None):
+        super().__init__(parent)
+        self.release = release
+        self.cancel_requested = False
+
+    def cancel(self):
+        self.cancel_requested = True
+
+    def run(self):
+        try:
+            destination = os.path.join(
+                tempfile.gettempdir(), f"LiHua-update-{self.release.version}"
+            )
+            path, checksum = download_release(
+                self.release,
+                Path(destination),
+                progress=lambda done, total: self.progress.emit(done, total),
+                cancelled=lambda: self.cancel_requested,
+            )
+            self.downloaded.emit(path, checksum)
+        except (OSError, UpdateError) as error:
+            self.failed.emit(str(error))
+
+
 class CRCCalculator:
     """CRC校验计算器"""
     
@@ -44,16 +132,7 @@ class CRCCalculator:
         多项式: 0x1021
         初始值: 0xFFFF
         """
-        crc = 0xFFFF
-        for byte in data:
-            crc ^= (byte << 8)
-            for _ in range(8):
-                if crc & 0x8000:
-                    crc = (crc << 1) ^ 0x1021
-                else:
-                    crc = crc << 1
-                crc &= 0xFFFF
-        return crc
+        return crc_hqx(bytes(data), 0xffff)
     
     @staticmethod
     def calculate_modbus_crc16(data):
@@ -78,16 +157,7 @@ class CRCCalculator:
         多项式: 0x1021
         初始值: 0x0000
         """
-        crc = 0x0000
-        for byte in data:
-            crc ^= (byte << 8)
-            for _ in range(8):
-                if crc & 0x8000:
-                    crc = (crc << 1) ^ 0x1021
-                else:
-                    crc = crc << 1
-                crc &= 0xFFFF
-        return crc
+        return crc_hqx(bytes(data), 0)
     
     @staticmethod
     def calculate_sum_check(data):
@@ -103,35 +173,149 @@ class CRCCalculator:
         return result
 
 
+PRESSURE_QUERY = bytes.fromhex('AA 12')
+
+
+def crc8(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ (0x07 if crc & 0x80 else 0)) & 0xff
+    return crc
+
+
+class PressurePoll:
+    """Pace pressure queries and bound the number awaiting USB delivery."""
+
+    MAX_PENDING = 96
+    REPLY_TIMEOUT = 0.2
+
+    def __init__(self, write):
+        self.write = write
+        self.period = None
+        self.next_send = 0.0
+        self.last_send = 0.0
+        self.pending = deque()
+        self.buffer = bytearray()
+        self.timeouts = 0
+        self.missing = 0
+        self.sequence = None
+        self.received = 0
+
+    def tick(self, now):
+        if self.pending and now - self.pending[0] >= self.REPLY_TIMEOUT:
+            self.timeouts += len(self.pending)
+            self.pending.clear()
+            self.buffer.clear()
+            self.next_send = now + self.REPLY_TIMEOUT
+        if self.period is None or now < self.next_send:
+            return
+        if now - self.last_send < self.period * 0.8:
+            return
+        window = self.MAX_PENDING if self.period < 0.020 else 1
+        if len(self.pending) >= window:
+            return
+        self.write(PRESSURE_QUERY)
+        self.last_send = now
+        self.pending.append(now)
+        if self.next_send == 0.0 or now - self.next_send >= self.REPLY_TIMEOUT:
+            self.next_send = now + self.period
+        else:
+            self.next_send += self.period
+
+    def feed(self, data):
+        if not self.pending:
+            return
+        self.buffer.extend(data)
+        while len(self.buffer) >= 2:
+            start = self.buffer.find(PRESSURE_QUERY)
+            if start < 0:
+                self.buffer[:] = self.buffer[-1:] if self.buffer[-1] == 0xaa else b''
+                return
+            del self.buffer[:start]
+            if len(self.buffer) < 7:
+                return
+            if crc8(self.buffer[:6]) != self.buffer[6]:
+                del self.buffer[0]
+                continue
+            sequence = self.buffer[2]
+            if self.sequence is not None:
+                delta = (sequence - self.sequence) & 0xff
+                if 1 < delta < 128:
+                    self.missing += delta - 1
+            self.sequence = sequence
+            self.received += 1
+            if self.pending:
+                self.pending.popleft()
+            del self.buffer[:7]
+
+
 class SerialThread(QThread):
     """串口接收线程"""
-    data_received = pyqtSignal(bytes)
+    data_received = pyqtSignal()
     connection_lost = pyqtSignal()
     
     def __init__(self):
         super().__init__()
         self.serial_port = None
-        self.running = False
+        self.pending = []
+        self.pending_lock = Lock()
         
     def set_serial(self, serial_port):
         self.serial_port = serial_port
+        bits = 1 + serial_port.bytesize + serial_port.stopbits + (serial_port.parity != serial.PARITY_NONE)
+        self.seconds_per_byte = bits / serial_port.baudrate
+        self.pressure_poll = PressurePoll(serial_port.write)
         
     def run(self):
-        self.running = True
-        while self.running:
-            if self.serial_port and self.serial_port.is_open:
-                try:
-                    if self.serial_port.in_waiting > 0:
-                        data = self.serial_port.read(self.serial_port.in_waiting)
-                        self.data_received.emit(data)
-                except Exception as e:
-                    print(f"读取串口数据错误: {e}")
-                    self.connection_lost.emit()
-                    self.running = False
-            self.msleep(10)
+        previous_switch_interval = sys.getswitchinterval()
+        sys.setswitchinterval(min(previous_switch_interval, 0.001))
+        try:
+            self.read_serial()
+        finally:
+            sys.setswitchinterval(previous_switch_interval)
+
+    def read_serial(self):
+        origin = datetime.now()
+        clock = time.monotonic()
+        was_polling = False
+        while not self.isInterruptionRequested():
+            try:
+                waiting = self.serial_port.in_waiting
+                poll = self.pressure_poll
+                polling = poll.period is not None or poll.pending
+                if bool(polling) != was_polling:
+                    was_polling = bool(polling)
+                    self.setPriority(QThread.HighPriority if was_polling else QThread.NormalPriority)
+                data = self.serial_port.read(min(65536, waiting)) if polling else self.serial_port.read(min(65536, max(1, waiting)))
+                if data:
+                    poll.feed(data)
+                    received_at = origin + timedelta(seconds=time.monotonic() - clock)
+                    with self.pending_lock:
+                        notify = not self.pending
+                        self.pending.append((data, received_at))
+                    if notify and not polling:
+                        self.data_received.emit()
+                    if not polling and waiting < 65536:
+                        self.msleep(4)
+                if polling:
+                    poll.tick(time.monotonic())
+                    remaining = max(poll.next_send, poll.last_send + (poll.period or 0) * 0.8) - time.monotonic()
+                    time.sleep(0 if 0 < remaining < 0.00035 else 0.0002)
+            except OSError as error:
+                print(f"读取串口数据错误: {error}")
+                self.connection_lost.emit()
+                break
     
+    def take_data(self):
+        with self.pending_lock:
+            data = self.pending
+            self.pending = []
+        return data
+
     def stop(self):
-        self.running = False
+        self.requestInterruption()
         self.wait()
 
 
@@ -158,12 +342,12 @@ class SplashScreenWidget(QSplashScreen):
         painter.setPen(QColor(255, 255, 255))
         title_font = QFont('Microsoft YaHei', 24, QFont.Bold)
         painter.setFont(title_font)
-        painter.drawText(0, 80, 600, 50, Qt.AlignCenter, '力华亘金-上位机监控系统')
+        painter.drawText(0, 80, 600, 50, Qt.AlignCenter, 'LiHua Smart Control')
         
         # 绘制版本信息
         version_font = QFont('Microsoft YaHei', 10)
         painter.setFont(version_font)
-        painter.drawText(0, 130, 600, 30, Qt.AlignCenter, 'Version 1.12')
+        painter.drawText(0, 130, 600, 30, Qt.AlignCenter, f'Version {HOST_VERSION}')
         
         painter.end()
         
@@ -225,36 +409,25 @@ class DataParser:
         """添加接收到的数据"""
         self.buffer.extend(data)
         
-    def parse(self):
+    def parse(self, received_at=None, seconds_per_byte=0):
         """解析数据帧,返回解析结果列表"""
         results = []
-        
-        while len(self.buffer) >= self.FRAME_LENGTH:
-            # 查找帧头
-            header_index = self.buffer.find(self.FRAME_HEADER)
-            
-            if header_index == -1:
-                # 没有找到帧头,清空缓冲区
-                self.buffer.clear()
+        offset = 0
+
+        while len(self.buffer) - offset >= self.FRAME_LENGTH:
+            start = self.buffer.find(self.FRAME_HEADER, offset)
+            if start < 0:
+                offset = max(offset, len(self.buffer) - len(self.FRAME_HEADER) + 1)
                 break
-            
-            # 删除帧头之前的无效数据
-            if header_index > 0:
-                self.buffer = self.buffer[header_index:]
-            
-            # 检查是否有完整帧
-            if len(self.buffer) < self.FRAME_LENGTH:
+            offset = start
+            end = start + self.FRAME_LENGTH
+            if end > len(self.buffer):
                 break
-            
-            # 提取一帧数据
-            frame = self.buffer[:self.FRAME_LENGTH]
-            
-            # 验证帧尾
-            if frame[36:38] != self.FRAME_TAIL:
-                # 帧尾不匹配,删除当前帧头,继续查找
-                self.buffer = self.buffer[2:]
+            frame = self.buffer[start:end]
+            if frame[-len(self.FRAME_TAIL):] != self.FRAME_TAIL:
+                offset += 1
                 continue
-            
+
             # 解析数据
             try:
                 # CO浓度 (Byte 2-3, uint16 LE)
@@ -269,7 +442,9 @@ class DataParser:
                 temperature = temp_raw / 10.0
                 
                 result = {
-                    'timestamp': datetime.now(),
+                    'timestamp': (received_at or datetime.now()) - timedelta(
+                        seconds=(len(self.buffer) - end) * seconds_per_byte
+                    ),
                     'co_concentration': co_concentration,
                     'co_avg': co_avg,
                     'temperature': temperature,
@@ -281,8 +456,9 @@ class DataParser:
                 print(f"解析数据错误: {e}")
             
             # 删除已处理的帧
-            self.buffer = self.buffer[self.FRAME_LENGTH:]
+            offset = end
         
+        del self.buffer[:offset]
         return results
 
 
@@ -301,82 +477,106 @@ class GenericProtocolParser:
         self.tail = bytes(protocol_config.get('tail', []))
         self.length = protocol_config.get('length', 0)
         self.crc_type = protocol_config.get('crc_type', '无')
+        if self.header == PRESSURE_QUERY and self.length == 7 and self.crc_type == '无':
+            self.crc_type = 'CRC8-07'
         self.enabled = protocol_config.get('enabled', True)
+        period = protocol_config.get('sample_period_us')
+        self.sample_period = period / 1e6 if isinstance(period, (int, float)) and 0 < period <= 1e9 else None
+        offset = protocol_config.get('sample_index_offset')
+        self.sample_index_offset = offset if type(offset) is int and 0 <= offset <= self.length - 4 else None
+        self.clock_anchor = None
+        self.clock_steps = 0
+        self.clock_index = None
     
     def add_data(self, data):
         """添加接收到的数据"""
-        self.buffer.extend(data)
-        # 限制缓冲区大小，防止内存溢出
-        if len(self.buffer) > 10240:
-            self.buffer = self.buffer[-5120:]
-    
-    def parse(self):
+        if self.enabled and self.length > 0:
+            self.buffer.extend(data)
+
+    def parse(self, received_at=None, seconds_per_byte=0):
         """解析数据帧，返回解析结果列表"""
         results = []
         
-        if not self.enabled:
+        if not self.enabled or self.length <= 0:
             return results
         
-        while len(self.buffer) >= self.length:
+        offset = 0
+        while len(self.buffer) - offset >= self.length:
             # 查找帧头
             if len(self.header) > 0:
-                header_index = self.buffer.find(self.header)
+                header_index = self.buffer.find(self.header, offset)
                 
                 if header_index == -1:
                     # 没有找到帧头，保留最后len(header)-1字节，防止帧头被截断
-                    if len(self.buffer) > len(self.header):
-                        self.buffer = self.buffer[-(len(self.header)-1):]
+                    offset = max(offset, len(self.buffer) - len(self.header) + 1)
                     break
                 
                 # 删除帧头之前的无效数据
-                if header_index > 0:
-                    self.buffer = self.buffer[header_index:]
+                offset = header_index
             
             # 检查是否有完整帧
-            if len(self.buffer) < self.length:
+            if len(self.buffer) - offset < self.length:
                 break
             
             # 提取一帧数据
-            frame = bytes(self.buffer[:self.length])
+            frame = bytes(self.buffer[offset:offset + self.length])
             
             # 验证帧尾
             if len(self.tail) > 0:
                 tail_start = self.length - len(self.tail)
                 if frame[tail_start:] != self.tail:
                     # 帧尾不匹配，删除当前帧头，继续查找
-                    skip_len = max(1, len(self.header))
-                    self.buffer = self.buffer[skip_len:]
+                    offset += 1
                     continue
             
             # 验证CRC（若配置了CRC，必须校验通过才解析）
             if not self._verify_crc(frame):
                 # CRC校验失败，记录日志并跳过该帧
-                frame_hex = ' '.join(f'{b:02X}' for b in frame)
-                print(f"[{self.name}] CRC校验失败，丢弃帧: {frame_hex}")
-                skip_len = max(1, len(self.header))
-                self.buffer = self.buffer[skip_len:]
+                offset += 1
                 continue
             
             # 解析成功
             result = {
-                'timestamp': datetime.now(),
+                'timestamp': self.sample_timestamp(
+                    frame, (received_at or datetime.now()) - timedelta(
+                        seconds=(len(self.buffer) - offset - self.length) * seconds_per_byte
+                    )
+                ),
                 'protocol_name': self.name,
-                'raw_frame': frame,
-                'frame_hex': ' '.join(f'{b:02X}' for b in frame)
+                'raw_frame': frame
             }
             results.append(result)
             
             # 删除已处理的帧
-            self.buffer = self.buffer[self.length:]
+            offset += self.length
         
+        del self.buffer[:offset]
         return results
     
+    def sample_timestamp(self, frame, arrival):
+        if self.sample_period is None:
+            return arrival
+        index = None
+        if self.sample_index_offset is not None:
+            index = struct.unpack_from('<I', frame, self.sample_index_offset)[0]
+        steps = 1 if index is None or self.clock_index is None else (index - self.clock_index) & 0xffffffff
+        if self.clock_anchor is None or steps >= 0x80000000:
+            self.clock_anchor = arrival
+            self.clock_steps = 0
+        else:
+            self.clock_steps += steps
+        self.clock_index = index
+        return self.clock_anchor + timedelta(seconds=self.clock_steps * self.sample_period)
+
     def _verify_crc(self, frame):
         """验证CRC校验（若配置了CRC，必须校验通过）"""
         if self.crc_type == '无':
             return True
         
         # CRC位于帧的最后2个字节（或1个字节）
+        if self.crc_type == 'CRC8-07':
+            return len(frame) >= 2 and crc8(frame[:-1]) == frame[-1]
+
         if self.crc_type in ['CRC16-XMODEM', 'CRC16-CCITT', 'CRC16-MODBUS']:
             if len(frame) < 3:
                 return False
@@ -395,10 +595,6 @@ class GenericProtocolParser:
                 # CCITT使用大端序（高字节在前）
                 crc_received = struct.unpack('>H', frame[-2:])[0]
                 crc_calculated = CRCCalculator.calculate_ccitt_crc16(data)
-            
-            # 调试输出（可选）
-            if crc_received != crc_calculated:
-                print(f"[{self.name}] CRC校验: 接收={crc_received:04X}, 计算={crc_calculated:04X}")
             
             return crc_received == crc_calculated
         
@@ -422,7 +618,53 @@ class GenericProtocolParser:
         return True
 
 
+class CurveSaveThread(QThread):
+    failed = pyqtSignal(str)
+
+    def __init__(self, folder, start_time, columns, plot_columns, parent):
+        super().__init__(parent)
+        self.folder = folder
+        self.start_time = start_time
+        self.columns = columns
+        self.plot_columns = plot_columns
+        self.plot_file = None
+        self.saved = False
+
+    def run(self):
+        filename = f"curve_data_{self.start_time:%Y%m%d_%H%M%S_%f}.xlsx"
+        target = os.path.join(self.folder, filename)
+        temporary = target + '.tmp'
+        try:
+            self.plot_file = tempfile.TemporaryFile(mode='w+b')
+            for series in self.plot_columns:
+                self.plot_file.write(np.asarray(series, dtype=np.float64).tobytes())
+            self.plot_file.flush()
+            os.makedirs(self.folder, exist_ok=True)
+            from openpyxl import Workbook
+
+            book = Workbook(write_only=True)
+            sheet = book.create_sheet()
+            sheet.append(list(self.columns))
+            for timestamp, *values in zip(*self.columns.values()):
+                sheet.append([timestamp.strftime('%Y-%m-%d %H:%M:%S.%f'), *values])
+            book.save(temporary)
+            os.replace(temporary, target)
+            self.saved = True
+        except Exception as error:
+            if self.plot_file is not None:
+                self.plot_file.close()
+                self.plot_file = None
+            self.failed.emit(str(error))
+            if os.path.exists(temporary):
+                try:
+                    os.remove(temporary)
+                except OSError:
+                    pass
+
+
 class PlotCanvas(FigureCanvas):
+    save_failed = pyqtSignal(str)
+    SAVE_POINTS = 250_000
     """绘图画布"""
     
     def __init__(self, parent=None, width=8, height=6, dpi=100):
@@ -457,21 +699,29 @@ class PlotCanvas(FigureCanvas):
         self.ax.set_xlim(auto=True)
         self.ax.set_ylim(auto=True)
         
-        self.fig.tight_layout(pad=2.0)
+        self.fig.tight_layout(pad=0.8)
+        self.mpl_connect("resize_event", self._fit_plot)
         
         # 用于记录是否使用自动缩放
         self.auto_scale = True
+        self.full_history = False
+        self.plot_history = []
+        self.history_overview = {}
         
         # 数据存储 - 取消点数限制，使用list
         self.time_data = []  # 相对时间(秒)，用于图表显示
         self.timestamp_data = []  # 绝对时间戳，用于Excel导出
         self.recording_start_time = None  # 记录开始时间
-        self.last_auto_save_time = None  # 上次自动保存时间
         self.auto_save_interval = 2 * 3600  # 2小时自动保存间隔（秒）
-        self.auto_save_path = ''  # 自动保存路径
+        self.save_thread = None
+        self.save_retry_after = 0
+        self.recording_generation = 0
+        self.saved_points = 0
+        self.auto_save_path = ''   # 自动保存路径
         
         # 曲线配置（最多50条）
         self.curve_configs = []
+        self.curve_signatures = []
         self.curve_data = []  # 每条曲线的数据list
         self.lines = []  # 每条曲线的Line2D对象
         
@@ -487,10 +737,21 @@ class PlotCanvas(FigureCanvas):
         }
         
         self.start_time = None
+        self.last_elapsed = 0.0
         
         # 初始化默认曲线配置（兼容旧版本）
         self.init_default_curves()
+        self.ax.callbacks.connect('xlim_changed', self._xlim_changed)
     
+    def _fit_plot(self, event):
+        if event.width >= 300 and event.height >= 160:
+            self.fig.tight_layout(pad=0.8)
+            self.update_plot()
+
+    def _xlim_changed(self, axes):
+        self.auto_scale = False
+        self.update_plot()
+
     def init_default_curves(self):
         """初始化默认的3条曲线配置"""
         default_curves = [
@@ -507,7 +768,10 @@ class PlotCanvas(FigureCanvas):
                 'enabled': True,
                 'record': True,
                 'bit_mode': False,
-                'bit_index': 0
+                'bit_index': 0,
+                'limit_enabled': False,
+                'min_value': 0.0,
+                'max_value': 9999.0
             },
             {
                 'name': '平均CO浓度',
@@ -522,7 +786,10 @@ class PlotCanvas(FigureCanvas):
                 'enabled': True,
                 'record': True,
                 'bit_mode': False,
-                'bit_index': 0
+                'bit_index': 0,
+                'limit_enabled': False,
+                'min_value': 0.0,
+                'max_value': 9999.0
             },
             {
                 'name': '温度',
@@ -537,24 +804,39 @@ class PlotCanvas(FigureCanvas):
                 'enabled': True,
                 'record': True,
                 'bit_mode': False,
-                'bit_index': 0
+                'bit_index': 0,
+                'limit_enabled': False,
+                'min_value': -50.0,
+                'max_value': 100.0
             }
         ]
         self.set_curve_configs(default_curves)
     
     def set_curve_configs(self, configs):
         """设置曲线配置（最多50条）"""
+        self.last_plot_state = None
+        previous_curves = self.curve_data
+        previous_signatures = self.curve_signatures
+        previous_valid = getattr(self, 'last_valid_values', [])
+        previous_values = getattr(self, 'last_curve_values', [])
         # 清除旧曲线
         for line in self.lines:
             line.remove()
         self.lines.clear()
-        self.curve_data.clear()
+        self.curve_data = []
         
         # 最多50条曲线
         self.curve_configs = configs[:50]
+        fields = ('protocol', 'start_byte', 'byte_count', 'data_type', 'coefficient',
+                  'divisor', 'offset', 'bit_mode', 'bit_index', 'limit_enabled',
+                  'min_value', 'max_value')
+        self.curve_signatures = [tuple(config.get(field) for field in fields)
+                                 for config in self.curve_configs]
+        self.last_valid_values = [0.0] * len(self.curve_configs)
+        self.last_curve_values = [0.0] * len(self.curve_configs)
         
         # 创建新曲线
-        for config in self.curve_configs:
+        for i, config in enumerate(self.curve_configs):
             color = self.color_map.get(config.get('color', '蓝色'), '#1f77b4')
             unit = config.get('unit', '')
             name = config.get('name', '曲线')
@@ -565,9 +847,15 @@ class PlotCanvas(FigureCanvas):
             self.lines.append(line)
             
             # 为每条曲线创建数据存储（无限制）
-            self.curve_data.append([])
+            if i < len(previous_signatures) and previous_signatures[i] == self.curve_signatures[i]:
+                self.curve_data.append(previous_curves[i])
+                self.last_valid_values[i] = previous_valid[i]
+                self.last_curve_values[i] = previous_values[i]
+            else:
+                self.curve_data.append([None] * len(self.time_data))
         
         self.update_legend()
+        self.update_plot()
         self.draw()
     
     def update_legend(self):
@@ -594,7 +882,9 @@ class PlotCanvas(FigureCanvas):
             if index < len(self.curve_configs):
                 self.curve_configs[index]['enabled'] = visible
             self.update_legend()
-            self.draw()
+            self.last_plot_state = None
+            self.update_plot()
+            self.draw_idle()
     
     def parse_value_from_frame(self, frame, config):
         """从数据帧中解析数值"""
@@ -665,9 +955,9 @@ class PlotCanvas(FigureCanvas):
         if self.start_time is None:
             self.start_time = data_dict['timestamp']
             self.recording_start_time = data_dict['timestamp']
-            self.last_auto_save_time = data_dict['timestamp']
         
-        elapsed = (data_dict['timestamp'] - self.start_time).total_seconds()
+        elapsed = max(self.last_elapsed, (data_dict['timestamp'] - self.start_time).total_seconds())
+        self.last_elapsed = elapsed
         self.time_data.append(elapsed)
         self.timestamp_data.append(data_dict['timestamp'])  # 存储绝对时间戳
         
@@ -676,39 +966,26 @@ class PlotCanvas(FigureCanvas):
             frame = data_dict['raw_frame']
             protocol_name = data_dict.get('protocol_name', None)
             
-            for i, config in enumerate(self.curve_configs):
-                if i < len(self.curve_data):
-                    # 检查协议是否匹配
-                    curve_protocol = config.get('protocol', None)
-                    if curve_protocol == protocol_name:
-                        value = self.parse_value_from_frame(frame, config)
-                        if value is not None:
-                            self.curve_data[i].append(value)
-                        else:
-                            self.curve_data[i].append(0.0)
-                    else:
-                        # 协议不匹配，不更新此曲线（但需要占位以保持索引一致）
-                        # 使用上一个值或0
-                        if self.curve_data[i]:
-                            self.curve_data[i].append(self.curve_data[i][-1])
-                        else:
-                            self.curve_data[i].append(0.0)
-        
-        # 限制最大数据点数，防止内存溢出（保留最近50000点，约14小时@1Hz）
-        if len(self.time_data) > 50000:
-            self.time_data.pop(0)
-            self.timestamp_data.pop(0)
-            for data_list in self.curve_data:
-                if data_list:
-                    data_list.pop(0)
-        
-        # 检查是否需要自动保存（2小时）
-        current_time = data_dict['timestamp']
-        if self.last_auto_save_time and \
-           (current_time - self.last_auto_save_time).total_seconds() >= self.auto_save_interval:
-            self.auto_save_and_reset()
-            self.last_auto_save_time = current_time
-        
+            for i, (config, series) in enumerate(zip(self.curve_configs, self.curve_data)):
+                previous = series[-1] if series else self.last_curve_values[i]
+                value = previous
+                if config.get('protocol') == protocol_name:
+                    value = self.parse_value_from_frame(frame, config)
+                    if value is None:
+                        value = 0.0
+                    elif config.get('limit_enabled', False):
+                        low = config.get('min_value', -1e9)
+                        high = config.get('max_value', 1e9)
+                        if value < low or value > high:
+                            value = self.last_valid_values[i]
+                        elif low <= value <= high:
+                            self.last_valid_values[i] = value
+                if value == 0.0 and config.get('limit_enabled', False):
+                    if config.get('min_value', -1e9) <= value <= config.get('max_value', 1e9):
+                        self.last_valid_values[i] = value
+                series.append(value)
+                self.last_curve_values[i] = value
+
     def zoom_x(self, factor):
         """缩放X轴
         factor > 1: 放大(显示更少数据)
@@ -718,8 +995,8 @@ class PlotCanvas(FigureCanvas):
         cur_xlim = self.ax.get_xlim()
         center = (cur_xlim[0] + cur_xlim[1]) / 2
         width = (cur_xlim[1] - cur_xlim[0]) * factor
-        self.ax.set_xlim([center - width/2, center + width/2])
-        self.draw()
+        self.ax.set_xlim([center - width/2, center + width/2], emit=False)
+        self.update_plot()
     
     def zoom_y(self, factor):
         """缩放Y轴
@@ -731,90 +1008,189 @@ class PlotCanvas(FigureCanvas):
         center = (cur_ylim[0] + cur_ylim[1]) / 2
         height = (cur_ylim[1] - cur_ylim[0]) * factor
         self.ax.set_ylim([center - height/2, center + height/2])
-        self.draw()
+        self.draw_idle()
     
     def reset_view(self):
         """重置视图为自动缩放"""
         self.auto_scale = True
-        if len(self.time_data) > 0:
-            # 收集所有可见曲线的数据
-            all_values = []
-            for i, (config, data) in enumerate(zip(self.curve_configs, self.curve_data)):
-                if config.get('enabled', True) and len(data) > 0:
-                    all_values.extend(data)
-            
-            if self.time_data and all_values:
-                self.ax.set_xlim(min(self.time_data), max(self.time_data))
-                self.ax.set_ylim(min(all_values), max(all_values))
-        
-        self.draw()
+        self.full_history = True
+        self.update_plot()
     
+    @staticmethod
+    def plot_points(x, y, budget):
+        if len(y) <= budget * 2:
+            return x, y
+        # A non-finite value is a break in the curve, not a pressure extremum.
+        width = (len(y) + budget - 1) // budget
+        full = (len(y) // width) * width
+        blocks = y[:full].reshape(-1, width)
+        bases = np.arange(len(blocks)) * width
+        finite = np.isfinite(blocks)
+        minimum = bases + np.argmin(np.where(finite, blocks, np.inf), axis=1)
+        maximum = bases + np.argmax(np.where(finite, blocks, -np.inf), axis=1)
+        gaps_mask = ~finite.all(axis=1)
+        gaps = bases[gaps_mask] + np.argmin(finite[gaps_mask], axis=1)
+        indices = np.unique(np.r_[0, minimum, maximum, gaps, np.arange(full, len(y)), len(y) - 1])
+        return x[indices], y[indices]
+
     def update_plot(self):
-        """更新曲线"""
-        if len(self.time_data) == 0:
+        """Render the current viewport from live and archived samples."""
+        if not self.time_data and not self.plot_history:
             return
-        
-        # 更新每条曲线的数据
-        for i, (line, config, data) in enumerate(zip(self.lines, self.curve_configs, self.curve_data)):
-            if config.get('enabled', True) and len(data) > 0:
-                line.set_data(self.time_data, data)
-        
-        # 在自动缩放模式下更新视图
-        if self.auto_scale:
-            all_values = []
-            for i, (config, data) in enumerate(zip(self.curve_configs, self.curve_data)):
-                if config.get('enabled', True) and len(data) > 0:
-                    all_values.extend(data)
-            
-            if self.time_data and all_values:
-                self.ax.set_xlim(min(self.time_data), max(self.time_data))
-                self.ax.set_ylim(min(all_values), max(all_values))
-        
-        self.draw()
-    
-    def auto_save_and_reset(self):
-        """自动保存当前数据并重置"""
-        if len(self.time_data) == 0:
+        view = None if self.auto_scale else tuple(sorted(self.ax.get_xlim()))
+        state = (len(self.time_data), self.last_elapsed, self.saved_points,
+                 self.full_history, view, self.ax.bbox.width)
+        if state == self.last_plot_state:
             return
-        
-        try:
-            # 生成文件名（带时间戳）
-            if self.auto_save_path:
-                base_path = self.auto_save_path
+        self.last_plot_state = state
+        budget = max(256, int(self.ax.bbox.width))
+        include_archive = self.full_history or view is not None or len(self.time_data) < self.SAVE_POINTS
+        archives = [
+            (count, signatures, file) for first, last, count, signatures, file in self.plot_history
+            if include_archive and (view is None and self.full_history
+                                    or view is not None and first <= view[1] and last >= view[0])
+        ]
+        if view is None and not self.full_history:
+            # Keep the live view moving smoothly across the save boundary.
+            archives = [(count, signatures, file)
+                        for _, _, count, signatures, file in self.plot_history[-1:]
+                        if len(self.time_data) < self.SAVE_POINTS]
+
+        sections = []
+        for count, signatures, file in archives:
+            matrix = np.memmap(file, dtype=np.float64, mode='r', shape=(len(signatures) + 1, count))
+            times = matrix[0]
+            if view is None:
+                first = 0 if self.full_history else max(0, count + len(self.time_data) - self.SAVE_POINTS)
+                last = count
             else:
-                base_path = os.path.join(os.getcwd(), 'auto_saved_data')
-            
-            # 创建目录
-            os.makedirs(base_path, exist_ok=True)
-            
-            # 生成文件名
-            timestamp_str = self.recording_start_time.strftime('%Y%m%d_%H%M%S')
-            filename = f'curve_data_{timestamp_str}.xlsx'
-            filepath = os.path.join(base_path, filename)
-            
-            # 导出数据
-            df = self.get_data_frame()
-            if df is not None:
-                df.to_excel(filepath, index=False)
-                print(f"自动保存曲线数据到: {filepath}")
-            
-            # 重置数据（开始新的记录周期）
-            self.clear_data()
-            
-        except Exception as e:
-            print(f"自动保存曲线数据失败: {e}")
-    
+                first = max(0, bisect_left(times, view[0]) - 1)
+                last = min(count, bisect_right(times, view[1]) + 1)
+            if first < last:
+                values = [matrix[i + 1, first:last] if i < len(signatures) and signatures[i] == signature
+                          else None for i, signature in enumerate(self.curve_signatures)]
+                sections.append((times[first:last], values,
+                                 file if view is None and self.full_history else None))
+
+        if self.time_data:
+            if view is None:
+                start = 0 if self.full_history else max(0, len(self.time_data) - self.SAVE_POINTS)
+                end = len(self.time_data)
+            else:
+                start = max(0, bisect_left(self.time_data, view[0]) - 1)
+                end = min(len(self.time_data), bisect_right(self.time_data, view[1]) + 1)
+            x = np.asarray(self.time_data[start:end], dtype=float)
+            if len(x):
+                sections.append((x, [series[start:end] for series in self.curve_data], None))
+
+        point_count = sum(len(x) for x, _, _ in sections)
+        low, high = np.inf, -np.inf
+        for i, (line, config) in enumerate(zip(self.lines, self.curve_configs)):
+            pieces = []
+            if config.get('enabled', True):
+                for x, values, archived in sections:
+                    if i >= len(values) or values[i] is None:
+                        continue
+                    y = np.asarray(values[i], dtype=float)
+                    if not len(y):
+                        continue
+                    segment_budget = max(1, budget * len(x) // point_count)
+                    if archived is not None:
+                        key = (archived, i)
+                        points = self.history_overview.get(key)
+                        if points is None:
+                            xx, yy = self.plot_points(x, y, 256)
+                            points = (xx.copy(), yy.copy())
+                            self.history_overview[key] = points
+                        x, y = points
+                    pieces.append(self.plot_points(x, y, segment_budget))
+            if pieces:
+                x = np.concatenate([item[0] for item in pieces])
+                y = np.concatenate([item[1] for item in pieces])
+                dense = point_count > budget * 2
+                x, y = self.plot_points(x, y, budget)
+                line.set_linestyle('None' if dense else '-')
+                line.set_marker('.' if dense else 'None')
+                line.set_markersize(2)
+                line.set_linewidth(1)
+                line.set_data(x, y)
+                if self.auto_scale:
+                    finite = y[np.isfinite(y)]
+                    if len(finite):
+                        low = min(low, finite.min())
+                        high = max(high, finite.max())
+            else:
+                line.set_data([], [])
+
+        if self.auto_scale and sections:
+            left, right = sections[0][0][0], sections[-1][0][-1]
+            if left == right:
+                left, right = left - 0.001, right + 0.001
+            self.ax.set_xlim(left, right, emit=False)
+            if np.isfinite(low) and np.isfinite(high):
+                margin = max(abs(low) * 0.05, 1e-9) if low == high else (high - low) * 0.05
+                self.ax.set_ylim(low - margin, high + margin, emit=False)
+        self.draw_idle()
+
+    def auto_save_and_reset(self):
+        """Save a bounded prefix while reception continues."""
+        if self.save_thread is not None or not self.time_data:
+            return
+        if time.monotonic() < self.save_retry_after:
+            return
+        age = (self.timestamp_data[-1] - self.timestamp_data[0]).total_seconds()
+        if len(self.time_data) < self.SAVE_POINTS and age < self.auto_save_interval:
+            return
+        count = min(self.SAVE_POINTS, len(self.time_data))
+        folder = self.auto_save_path or os.path.join(SETTINGS or os.getcwd(), 'auto_saved_data')
+        plot_columns = [self.time_data[:count], *(series[:count] for series in self.curve_data)]
+        worker = CurveSaveThread(folder, self.timestamp_data[0], self.export_columns(count), plot_columns, self)
+        worker.failed.connect(self.save_failed)
+        generation = self.recording_generation
+        signatures = self.curve_signatures[:]
+
+        def saved():
+            if worker.saved and generation == self.recording_generation:
+                times = plot_columns[0]
+                self.plot_history.append((times[0], times[-1], count, signatures, worker.plot_file))
+                del self.time_data[:count]
+                del self.timestamp_data[:count]
+                for series in self.curve_data:
+                    del series[:count]
+                self.saved_points += count
+            elif worker.plot_file is not None:
+                worker.plot_file.close()
+            elif not worker.saved:
+                self.save_retry_after = time.monotonic() + 30
+            self.save_thread = None
+            worker.deleteLater()
+
+        worker.finished.connect(saved)
+        self.save_thread = worker
+        worker.start()
+
     def set_auto_save_path(self, path):
         """设置自动保存路径"""
         self.auto_save_path = path
     
     def clear_data(self):
         """清空数据"""
+        self.last_plot_state = None
+        self.recording_generation += 1
+        self.saved_points = 0
+        self.last_valid_values = [0.0] * len(self.curve_configs)
+        self.last_curve_values = [0.0] * len(self.curve_configs)
         self.time_data.clear()
         self.timestamp_data.clear()
         for data in self.curve_data:
             data.clear()
         self.start_time = None
+        self.last_elapsed = 0.0
+        self.full_history = False
+        for _, _, _, _, file in self.plot_history:
+            file.close()
+        self.plot_history.clear()
+        self.history_overview.clear()
         self.recording_start_time = None
         
         for line in self.lines:
@@ -822,26 +1198,21 @@ class PlotCanvas(FigureCanvas):
         
         self.draw()
     
-    def get_data_frame(self):
-        """获取数据DataFrame用于导出（只导出标记为记录的曲线）"""
-        if len(self.time_data) == 0:
-            return None
-        
-        # 使用实际时间戳而不是相对秒数
-        time_strings = [ts.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3] for ts in self.timestamp_data]
-        data_dict = {'时间': time_strings}
-        
+    def export_columns(self, count=None):
+        columns = {'时间': self.timestamp_data[:count]}
         for i, (config, data) in enumerate(zip(self.curve_configs, self.curve_data)):
-            # 只导出标记为记录的曲线
-            record = config.get('record', True)  # 默认为True以兼容旧配置
-            if record and len(data) > 0:
+            if config.get('record', True) and data:
                 name = config.get('name', f'曲线{i+1}')
                 unit = config.get('unit', '')
-                column_name = f"{name}({unit})" if unit else name
-                data_dict[column_name] = data.copy()
-        
-        df = pd.DataFrame(data_dict)
-        return df
+                columns[f"{name}({unit})" if unit else name] = data[:count]
+        return columns
+
+    def get_data_frame(self):
+        if not self.time_data:
+            return None
+        columns = self.export_columns()
+        columns['时间'] = [ts.strftime('%Y-%m-%d %H:%M:%S.%f') for ts in columns['时间']]
+        return pd.DataFrame(columns)
 
 
 class ProtocolConfigDialog(QDialog):
@@ -884,7 +1255,7 @@ class ProtocolConfigDialog(QDialog):
         # CRC校验
         layout.addWidget(QLabel('CRC校验:'), 3, 0)
         self.combo_crc = QComboBox()
-        self.combo_crc.addItems(['无', 'CRC16-XMODEM', 'CRC16-CCITT', 'CRC16-MODBUS', '累加和', '异或'])
+        self.combo_crc.addItems(['无', 'CRC16-XMODEM', 'CRC16-CCITT', 'CRC16-MODBUS', '累加和', '异或', 'CRC8-07'])
         layout.addWidget(self.combo_crc, 3, 1, 1, 3)
         
         # CRC位置说明
@@ -1049,6 +1420,14 @@ class CustomDisplayDialog(QDialog):
         self.spin_decimals.setValue(2)
         layout.addWidget(self.spin_decimals, 6, 1)
         
+        # 字体大小
+        layout.addWidget(QLabel('字体大小(pt):'), 6, 2)
+        self.spin_font_size = QSpinBox()
+        self.spin_font_size.setRange(6, 48)
+        self.spin_font_size.setValue(8)
+        self.spin_font_size.setToolTip('设置显示窗口的字体大小(6-48pt)')
+        layout.addWidget(self.spin_font_size, 6, 3)
+        
         # 启用/禁用
         self.check_enabled = QCheckBox('启用此窗口')
         self.check_enabled.setChecked(True)
@@ -1082,6 +1461,7 @@ class CustomDisplayDialog(QDialog):
             self.spin_offset.setValue(display_data.get('offset', 0.0))
             self.edit_unit.setText(display_data.get('unit', ''))
             self.spin_decimals.setValue(display_data.get('decimals', 2))
+            self.spin_font_size.setValue(display_data.get('font_size', 8))
             self.check_enabled.setChecked(display_data.get('enabled', True))
     
     def get_data(self):
@@ -1096,6 +1476,7 @@ class CustomDisplayDialog(QDialog):
             'offset': self.spin_offset.value(),
             'unit': self.edit_unit.text(),
             'decimals': self.spin_decimals.value(),
+            'font_size': self.spin_font_size.value(),
             'enabled': self.check_enabled.isChecked()
         }
 
@@ -1221,23 +1602,49 @@ class CurveConfigDialog(QDialog):
         self.combo_color.addItems(['蓝色', '绿色', '红色', '橙色', '紫色', '青色', '品红'])
         layout.addWidget(self.combo_color, 5, 1, 1, 3)
         
+        # 数据限值过滤
+        self.check_limit_enabled = QCheckBox('启用限值:')
+        self.check_limit_enabled.setToolTip('启用后，超出设定范围的数据将用上次正常值替代，防止异常数据污染曲线')
+        self.check_limit_enabled.toggled.connect(self.on_limit_enabled_toggled)
+        layout.addWidget(self.check_limit_enabled, 6, 0)
+        
+        layout.addWidget(QLabel('最小值:'), 6, 1)
+        self.spin_min_value = QDoubleSpinBox()
+        self.spin_min_value.setRange(-1e9, 1e9)
+        self.spin_min_value.setValue(0.0)
+        self.spin_min_value.setDecimals(4)
+        self.spin_min_value.setSingleStep(1.0)
+        self.spin_min_value.setEnabled(False)
+        self.spin_min_value.setToolTip('数据下限，低于此值时视为无效数据')
+        layout.addWidget(self.spin_min_value, 6, 2)
+        
+        layout.addWidget(QLabel('最大值:'), 6, 3)
+        self.spin_max_value = QDoubleSpinBox()
+        self.spin_max_value.setRange(-1e9, 1e9)
+        self.spin_max_value.setValue(9999.0)
+        self.spin_max_value.setDecimals(4)
+        self.spin_max_value.setSingleStep(1.0)
+        self.spin_max_value.setEnabled(False)
+        self.spin_max_value.setToolTip('数据上限，高于此值时视为无效数据')
+        layout.addWidget(self.spin_max_value, 6, 4)
+        
         # 启用/禁用
         self.check_enabled = QCheckBox('启用此曲线')
         self.check_enabled.setChecked(True)
         self.check_enabled.setToolTip('启用后曲线会显示在主界面和图表中')
-        layout.addWidget(self.check_enabled, 6, 0, 1, 2)
+        layout.addWidget(self.check_enabled, 7, 0, 1, 2)
         
         # 记录选项
         self.check_record = QCheckBox('记录此曲线')
         self.check_record.setChecked(True)
         self.check_record.setToolTip('勾选后此曲线数据将被导出到Excel文件')
-        layout.addWidget(self.check_record, 6, 2, 1, 2)
+        layout.addWidget(self.check_record, 7, 2, 1, 2)
         
         # 按钮
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons, 7, 0, 1, 4)
+        layout.addWidget(buttons, 8, 0, 1, 4)
         
         # 加载数据
         if curve_data:
@@ -1274,6 +1681,12 @@ class CurveConfigDialog(QDialog):
             
             # 记录选项
             self.check_record.setChecked(curve_data.get('record', True))
+            
+            # 限值过滤配置
+            limit_enabled = curve_data.get('limit_enabled', False)
+            self.check_limit_enabled.setChecked(limit_enabled)
+            self.spin_min_value.setValue(curve_data.get('min_value', 0.0))
+            self.spin_max_value.setValue(curve_data.get('max_value', 9999.0))
     
     def on_bit_mode_toggled(self, checked):
         """位模式切换时的处理"""
@@ -1283,6 +1696,11 @@ class CurveConfigDialog(QDialog):
         if checked:
             # 启用位模式时，强制设置为1字节
             self.spin_byte_count.setValue(1)
+    
+    def on_limit_enabled_toggled(self, checked):
+        """限值过滤切换时的处理"""
+        self.spin_min_value.setEnabled(checked)
+        self.spin_max_value.setEnabled(checked)
     
     def get_data(self):
         return {
@@ -1299,7 +1717,10 @@ class CurveConfigDialog(QDialog):
             'enabled': self.check_enabled.isChecked(),
             'record': self.check_record.isChecked(),
             'bit_mode': self.check_bit_mode.isChecked(),
-            'bit_index': self.spin_bit_index.value()
+            'bit_index': self.spin_bit_index.value(),
+            'limit_enabled': self.check_limit_enabled.isChecked(),
+            'min_value': self.spin_min_value.value(),
+            'max_value': self.spin_max_value.value()
         }
 
 
@@ -1521,11 +1942,19 @@ class PresetCommandDialog(QDialog):
         range_layout.addWidget(self.spin_data_max)
         layout.addLayout(range_layout, 5, 2)
         
+        # 字体大小
+        layout.addWidget(QLabel('字体大小(pt):'), 6, 0)
+        self.spin_font_size = QSpinBox()
+        self.spin_font_size.setRange(6, 24)
+        self.spin_font_size.setValue(7)
+        self.spin_font_size.setToolTip('设置按钮的字体大小(6-24pt)')
+        layout.addWidget(self.spin_font_size, 6, 1, 1, 2)
+        
         # 按钮
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons, 6, 0, 1, 3)
+        layout.addWidget(buttons, 7, 0, 1, 3)
         
         # 加载数据
         if preset_data:
@@ -1542,6 +1971,7 @@ class PresetCommandDialog(QDialog):
             self.check_data_fill.setChecked(preset_data.get('data_fill_enabled', False))
             self.spin_data_min.setValue(preset_data.get('data_min', 0))
             self.spin_data_max.setValue(preset_data.get('data_max', 65535))
+            self.spin_font_size.setValue(preset_data.get('font_size', 7))
     
     def on_periodic_toggled(self, checked):
         self.spin_period.setEnabled(checked)
@@ -1561,7 +1991,8 @@ class PresetCommandDialog(QDialog):
             'period': self.spin_period.value(),
             'data_fill_enabled': self.check_data_fill.isChecked(),
             'data_min': self.spin_data_min.value(),
-            'data_max': self.spin_data_max.value()
+            'data_max': self.spin_data_max.value(),
+            'font_size': self.spin_font_size.value()
         }
 
 
@@ -1687,7 +2118,7 @@ class SerialParamsDialog(QDialog):
     def __init__(self, parent=None, current_params=None):
         super().__init__(parent)
         self.setWindowTitle('串口参数配置')
-        self.setMinimumWidth(350)
+        self.setMinimumWidth(400)
         
         layout = QVBoxLayout()
         layout.setSpacing(10)
@@ -1700,10 +2131,12 @@ class SerialParamsDialog(QDialog):
         # 波特率
         params_layout.addWidget(QLabel("波特率:"), 0, 0)
         self.combo_baudrate = QComboBox()
+        self.combo_baudrate.setEditable(True)  # 允许手动输入
         self.combo_baudrate.setMinimumHeight(28)
-        self.combo_baudrate.addItems(['2400', '4800', '9600', '14400', '19200', '38400', 
-                                      '57600', '115200', '128000', '256000', '460800', '921600'])
+        self.combo_baudrate.addItems(['1200', '2400', '4800', '9600', '19200', '38400', 
+                                      '57600', '115200', '230400', '460800', '921600'])
         self.combo_baudrate.setCurrentText('115200')
+        self.combo_baudrate.lineEdit().setPlaceholderText('可输入自定义波特率')
         params_layout.addWidget(self.combo_baudrate, 0, 1)
         
         # 数据位
@@ -1733,6 +2166,36 @@ class SerialParamsDialog(QDialog):
         params_group.setLayout(params_layout)
         layout.addWidget(params_group)
         
+        # 波特率校准提示组
+        calibration_group = QGroupBox('波特率校准提示')
+        calibration_layout = QVBoxLayout()
+        
+        tip_label = QLabel(
+            '<b>波特率精度优化建议：</b><br>'
+            '• <b>自定义波特率：</b>波特率输入框支持手动输入任意值（如115201、115193等）<br>'
+            '• <b>硬件因素：</b>波特率误差主要来自USB转串口芯片的晶振精度<br>'
+            '• <b>误差范围：</b>通常±2%以内可正常通信，超过可能丢包<br>'
+            '• <b>测试方法：</b>使用示波器或逻辑分析仪测量实际波特率<br>'
+            '• <b>常见补偿：</b>若测得实际115200为115193，可输入115193补偿<br>'
+            '• <b>驱动优化：</b>更新USB转串口驱动至最新版本<br>'
+            '• <b>硬件建议：</b>使用FTDI、Prolific等品牌芯片，精度更高'
+        )
+        tip_label.setWordWrap(True)
+        tip_label.setStyleSheet("""
+            QLabel {
+                color: #555;
+                font-size: 9pt;
+                line-height: 1.4;
+                padding: 8px;
+                background-color: rgba(255, 248, 220, 0.3);
+                border-radius: 6px;
+            }
+        """)
+        calibration_layout.addWidget(tip_label)
+        
+        calibration_group.setLayout(calibration_layout)
+        layout.addWidget(calibration_group)
+        
         # 加载当前参数
         if current_params:
             self.combo_baudrate.setCurrentText(str(current_params.get('baudrate', '115200')))
@@ -1750,19 +2213,37 @@ class SerialParamsDialog(QDialog):
     
     def get_params(self):
         """获取配置参数"""
+        baudrate_text = self.combo_baudrate.currentText().strip()
+        
+        # 验证波特率输入
+        try:
+            baudrate_value = int(baudrate_text)
+            if baudrate_value < 300 or baudrate_value > 4000000:
+                QMessageBox.warning(self, '波特率错误', 
+                                  '波特率必须在 300 到 4000000 之间！')
+                return None
+        except ValueError:
+            QMessageBox.warning(self, '波特率错误', 
+                              '波特率必须是有效的数字！')
+            return None
+        
         return {
-            'baudrate': self.combo_baudrate.currentText(),
+            'baudrate': baudrate_text,
             'databits': self.combo_databits.currentText(),
             'stopbits': self.combo_stopbits.currentText(),
             'parity': self.combo_parity.currentText()
         }
 
 
-class SerialMonitorApp(QMainWindow):
+from upgrade_ui import UpgradeMixin
+from app_protocol import AppVersionStream, encode_app_version_request
+
+class SerialMonitorApp(UpgradeMixin, QMainWindow):
     """串口上位机主窗口"""
     
-    CONFIG_FILE = "serial_config.json"
-    LAYOUT_FILE = "window_layout.json"  # 窗口布局配置文件
+    CONFIG_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else ""
+    CONFIG_FILE = os.path.join(CONFIG_DIR, "serial_config.json")
+    LAYOUT_FILE = os.path.join(CONFIG_DIR, "window_layout.json")  # 窗口布局配置文件
     
     def __init__(self, splash=None):
         super().__init__()
@@ -1770,7 +2251,10 @@ class SerialMonitorApp(QMainWindow):
         self.serial_port = None
         self.serial_thread = None
         self.parser = DataParser()
-        self.raw_data_buffer = []
+        self.raw_data_buffer = None
+        self.pending_display_frames = {}
+        self.pending_protocol_logs = {}
+        self.raw_write_failed = False
         
         # 预设命令相关
         self.preset_commands = []
@@ -1819,7 +2303,20 @@ class SerialMonitorApp(QMainWindow):
         # 协议管理相关
         self.protocol_configs = []  # 协议配置列表
         self.protocol_parsers = []  # 协议解析器列表
-        
+
+        # RS485 Bootloader 升级相关
+        self.rs485_upgrade_mode = False
+        self.file_dialog_memory = {}
+        self.app_version_parser = AppVersionStream()
+        self.app_version_pending = False
+        self._update_check_job = None
+        self._update_download_job = None
+        self._update_progress_dialog = None
+        self._update_close_requested = False
+        self.app_version_timer = QTimer()
+        self.app_version_timer.setSingleShot(True)
+        self.app_version_timer.timeout.connect(self._app_version_timeout)
+
         # 【重要】先创建所有定时器，确保在setup_dock_signals()之前就存在
         # 定时器 - 用于更新曲线(1Hz)
         self.plot_timer = QTimer()
@@ -1837,7 +2334,7 @@ class SerialMonitorApp(QMainWindow):
         # 定时器 - 用于刷新接收缓冲区(检查帧超时)
         self.rx_flush_timer = QTimer()
         self.rx_flush_timer.timeout.connect(self.flush_rx_buffer)
-        
+
         self.init_ui()
         
         if self.splash:
@@ -1850,7 +2347,9 @@ class SerialMonitorApp(QMainWindow):
             self.splash.update_progress(80, '正在加载配置...')
         
         # 加载配置并恢复布局
-        self.load_config(restore_layout=True)
+        self.load_config()
+        if not self.load_window_layout():
+            self.apply_recommended_layout()
         
         # 在加载配置后重新更新背景（此时背景路径已从配置文件加载）
         self.update_background()
@@ -1861,25 +2360,31 @@ class SerialMonitorApp(QMainWindow):
         # 启动定时器
         self.port_refresh_timer.start(2000)
         self.rx_flush_timer.start(50)  # 每50ms检查一次
+        if getattr(sys, "frozen", False):
+            QTimer.singleShot(2500, lambda: self.check_for_updates(silent=True))
     
     def init_ui(self):
         """初始化界面"""
         if self.splash:
             self.splash.update_progress(10, '正在初始化主窗口...')
         
-        self.setWindowTitle('力华亘金-上位机监控系统') # 设置窗口标题
-        self.setGeometry(100, 100, 1500, 900)
+        self.setWindowTitle('LiHua Smart Control') # 设置窗口标题
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1500, int(screen.width()*.95)), min(900, int(screen.height()*.92)))
+        self.move(screen.center() - self.rect().center())
         
         # 设置窗口图标
         icon_files = ['lihua_logo.png', 'icon.png', 'logo.ico', 'app.ico']
         from PyQt5.QtGui import QIcon
         for icon_file in icon_files:
+            icon_file = os.path.join(ASSETS, icon_file)
             if os.path.exists(icon_file):
                 self.setWindowIcon(QIcon(icon_file))
                 break
         
         # 启用QDockWidget嵌套和分组功能
         self.setDockNestingEnabled(True)
+        self.setTabPosition(Qt.AllDockWidgetAreas, QTabWidget.North)
         
         # 设置角落区域分配，优化布局
         self.setCorner(Qt.TopLeftCorner, Qt.LeftDockWidgetArea)
@@ -2199,9 +2704,9 @@ class SerialMonitorApp(QMainWindow):
             QTabBar::tab {
                 background-color: rgba(255, 255, 255, 0.3);
                 color: #555;
-                padding: 8px 20px;
-                border-radius: 6px;
-                margin: 4px 2px;
+                padding: 5px 11px;
+                border-radius: 5px;
+                margin: 2px 1px;
                 border: 1px solid transparent;
             }
             QTabBar::tab:selected {
@@ -2218,6 +2723,7 @@ class SerialMonitorApp(QMainWindow):
         
         # 创建空的中心区域（显示背景）
         central_widget = QWidget()
+        central_widget.setMaximumHeight(0)
         self.setCentralWidget(central_widget)
         
         # 创建各个dock窗口（包括曲线窗口）
@@ -2579,6 +3085,9 @@ class SerialMonitorApp(QMainWindow):
         
         # 绘图画布
         self.plot_canvas = PlotCanvas(self, width=8, height=6)
+        self.plot_canvas.save_failed.connect(
+            lambda error: self.log(f"曲线自动保存失败，数据仍在内存：{error}", "ERROR")
+        )
         # 设置大小策略为Expanding，确保随窗口缩放
         self.plot_canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.plot_canvas.updateGeometry()
@@ -2639,6 +3148,12 @@ class SerialMonitorApp(QMainWindow):
         
         # 7. 日志窗口dock
         self.create_log_dock()
+        
+        # 8. PID参数配置dock
+        self.create_pid_config_dock()
+
+        # 9. RS485 Bootloader 固件升级dock
+        self.create_rs485_upgrade_dock()
     
     def create_serial_config_dock(self):
         """创建串口配置dock窗口"""
@@ -2654,6 +3169,7 @@ class SerialMonitorApp(QMainWindow):
         layout.setSpacing(10)
         layout.setContentsMargins(5, 5, 5, 5)
         
+        panel.setStyleSheet("QGroupBox { padding: 10px 4px 4px; margin-top: 8px; }")
         self.create_serial_config_group(layout)
         layout.addStretch()
         
@@ -2859,13 +3375,497 @@ class SerialMonitorApp(QMainWindow):
         self.addDockWidget(Qt.BottomDockWidgetArea, dock)
         self.log_dock = dock
     
+    def create_pid_config_dock(self):
+        """创建PID参数配置dock窗口"""
+        dock = QDockWidget('PID参数配置', self)
+        dock.setObjectName('PIDConfigDock')
+        dock.setAllowedAreas(Qt.AllDockWidgetAreas)
+        
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setSpacing(10)
+        layout.setContentsMargins(5, 5, 5, 5)
+        
+        self.create_pid_config_group(layout)
+        layout.addStretch()
+        
+        scroll.setWidget(panel)
+        dock.setWidget(scroll)
+        self.addDockWidget(Qt.RightDockWidgetArea, dock)
+        self.pid_config_dock = dock
+
+    def create_rs485_upgrade_dock(self):
+        """创建 方案 C RS485 Bootloader 固件升级窗口。"""
+        dock = QDockWidget('固件打包与升级', self)
+        dock.setObjectName('RS485UpgradeDock')
+        dock.setAllowedAreas(Qt.AllDockWidgetAreas)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        connection_group = QGroupBox('设备连接')
+        connection_layout = QGridLayout(connection_group)
+        connection_layout.addWidget(QLabel('设备地址:'), 0, 0)
+        self.rs485_address_spin = QSpinBox()
+        self.rs485_address_spin.setRange(0, 0xFE)
+        self.rs485_address_spin.setDisplayIntegerBase(16)
+        self.rs485_address_spin.setPrefix('0x')
+        self.rs485_address_spin.setValue(0x01)
+        self.rs485_address_spin.setToolTip('默认 0x01；广播地址 0xFF 不可用')
+        connection_layout.addWidget(self.rs485_address_spin, 0, 1)
+
+        self.rs485_probe_button = QPushButton('检测 Boot/镜像')
+        self.rs485_probe_button.clicked.connect(self.probe_rs485_device)
+        connection_layout.addWidget(self.rs485_probe_button, 0, 2)
+
+        self.rs485_app_version_button = QPushButton('读取 APP 版本')
+        self.rs485_app_version_button.clicked.connect(self.read_app_version)
+        connection_layout.addWidget(self.rs485_app_version_button, 0, 3)
+
+        self.rs485_device_label = QLabel('设备: 未检测')
+        self.rs485_device_label.setWordWrap(True)
+        self.rs485_device_label.setStyleSheet('color: #606266; padding: 4px;')
+        connection_layout.addWidget(self.rs485_device_label, 1, 0, 1, 2)
+        self.rs485_app_version_label = QLabel('APP 运行版本: 未读取')
+        self.rs485_app_version_label.setWordWrap(True)
+        self.rs485_app_version_label.setStyleSheet('color: #606266; padding: 4px;')
+        connection_layout.addWidget(self.rs485_app_version_label, 1, 2, 1, 2)
+        self.add_universal(connection_layout)
+        layout.addWidget(connection_group)
+
+        firmware_group = QGroupBox('Application 固件')
+        firmware_layout = QGridLayout(firmware_group)
+        firmware_layout.addWidget(QLabel('文件:'), 0, 0)
+        self.rs485_file_edit = QLineEdit()
+        self.rs485_file_edit.setReadOnly(True)
+        self.rs485_file_edit.setPlaceholderText('选择 .lhfw，或从 HEX / BIN 制作固件包')
+        firmware_layout.addWidget(self.rs485_file_edit, 0, 1, 1, 2)
+        self.rs485_browse_button = QPushButton('选择验包…')
+        self.rs485_browse_button.clicked.connect(self.browse_rs485_firmware)
+        firmware_layout.addWidget(self.rs485_browse_button, 0, 3)
+
+        self.pack_button = QPushButton("制作固件包…")
+        self.pack_button.clicked.connect(self.open_packer)
+        firmware_layout.addWidget(self.pack_button, 1, 0, 1, 2)
+        self.rs485_auto_reset_check = QCheckBox('提交成功后自动 RESET')
+        self.rs485_auto_reset_check.setChecked(True)
+        firmware_layout.addWidget(self.rs485_auto_reset_check, 1, 2, 1, 2)
+
+        self.rs485_firmware_label = QLabel('固件: 未加载')
+        self.rs485_firmware_label.setWordWrap(True)
+        self.rs485_firmware_label.setStyleSheet(
+            'background-color: rgba(255,255,255,0.65); border: 1px solid #dcdfe6; '
+            'border-radius: 6px; padding: 6px; color: #303133;'
+        )
+        firmware_layout.addWidget(self.rs485_firmware_label, 2, 0, 1, 4)
+        layout.addWidget(firmware_group)
+
+        operation_group = QGroupBox('升级操作')
+        operation_layout = QVBoxLayout(operation_group)
+        self.rs485_state_label = QLabel('状态: 空闲')
+        self.rs485_state_label.setWordWrap(True)
+        self.rs485_state_label.setStyleSheet('font-weight: bold; color: #409EFF;')
+        operation_layout.addWidget(self.rs485_state_label)
+        self.rs485_progress = QProgressBar()
+        self.rs485_progress.setRange(0, 100)
+        self.rs485_progress.setValue(0)
+        self.rs485_progress.setFormat('%p% (0/0 bytes ACK)')
+        operation_layout.addWidget(self.rs485_progress)
+
+        operation_buttons = QHBoxLayout()
+        self.rs485_start_button = QPushButton('开始升级')
+        self.rs485_start_button.setEnabled(False)
+        self.rs485_start_button.setStyleSheet(
+            'QPushButton { background-color: #409EFF; color: white; font-weight: bold; '
+            'padding: 8px; border-radius: 6px; }'
+            'QPushButton:disabled { background-color: #a0cfff; }'
+        )
+        self.rs485_start_button.clicked.connect(self.start_rs485_upgrade)
+        operation_buttons.addWidget(self.rs485_start_button)
+
+        self.rs485_cancel_button = QPushButton('取消 / ABORT')
+        self.rs485_cancel_button.setEnabled(False)
+        self.rs485_cancel_button.clicked.connect(self.cancel_rs485_upgrade)
+        operation_buttons.addWidget(self.rs485_cancel_button)
+
+        self.rs485_reset_button = QPushButton('RESET')
+        self.rs485_reset_button.setEnabled(False)
+        self.rs485_reset_button.setToolTip('仅本次 END/VERIFY 成功后可用')
+        self.rs485_reset_button.clicked.connect(self.reset_rs485_device)
+        operation_buttons.addWidget(self.rs485_reset_button)
+        operation_layout.addLayout(operation_buttons)
+
+        safety_label = QLabel(
+            '安全约束：仅发送规范化 Application 镜像；不提供任意地址读写/擦除。'
+            '升级期间严格一问一答，进度只按设备 ACK 的 expected_offset 推进。'
+        )
+        safety_label.setWordWrap(True)
+        safety_label.setStyleSheet('color: #E6A23C; font-size: 8pt; padding: 4px;')
+        operation_layout.addWidget(safety_label)
+        layout.addWidget(operation_group)
+
+        log_group = QGroupBox('RS485升级日志')
+        log_layout = QVBoxLayout(log_group)
+        self.rs485_log_text = QTextEdit()
+        self.rs485_log_text.setReadOnly(True)
+        self.rs485_log_text.setFont(QFont('Consolas', 8))
+        self.rs485_log_text.setMinimumHeight(180)
+        log_layout.addWidget(self.rs485_log_text)
+        log_buttons = QHBoxLayout()
+        clear_button = QPushButton('清空')
+        clear_button.clicked.connect(self.rs485_log_text.clear)
+        log_buttons.addWidget(clear_button)
+        export_button = QPushButton('导出日志')
+        export_button.clicked.connect(self.export_rs485_log)
+        log_buttons.addWidget(export_button)
+        log_buttons.addStretch()
+        log_layout.addLayout(log_buttons)
+        layout.addWidget(log_group)
+        layout.addStretch()
+
+        scroll.setWidget(panel)
+        dock.setWidget(scroll)
+        self.addDockWidget(Qt.RightDockWidgetArea, dock)
+        self.rs485_upgrade_dock = dock
+    
+    def create_pid_config_group(self, parent_layout):
+        """创建PID参数配置组"""
+        # 初始化默认PID配置
+        if not hasattr(self, 'pid_config') or self.pid_config is None:
+            self.pid_config = {
+                'rows': 4,
+                'cols': 13,
+                'header': [0xA8, 0xA8],
+                'crc_type': 'CRC16-MODBUS',
+                'data': [
+                    [2400, 150, 0.3, 0.008, 0.0, 300, 0.4, 0.012, 0.0, 2400, 0.5, 0.020, 0.0],
+                    [2800, 150, 0.3, 0.008, 0.0, 300, 0.4, 0.012, 0.0, 2400, 0.5, 0.020, 0.0],
+                    [3200, 150, 0.4, 0.010, 0.0, 300, 0.5, 0.012, 0.0, 3000, 0.6, 0.020, 0.0],
+                    [3600, 150, 0.5, 0.010, 0.0, 300, 0.6, 0.016, 0.0, 3600, 0.8, 0.020, 0.0],
+                ]
+            }
+        
+        # 顶部配置区
+        config_group = QGroupBox('发送配置')
+        config_layout = QGridLayout()
+        
+        # 帧头配置
+        config_layout.addWidget(QLabel('帧头(Hex):'), 0, 0)
+        self.pid_edit_header = QLineEdit()
+        header_hex = ' '.join(f'{b:02X}' for b in self.pid_config['header'])
+        self.pid_edit_header.setText(header_hex)
+        self.pid_edit_header.setPlaceholderText('例如: A8 A8 (用空格分隔)')
+        config_layout.addWidget(self.pid_edit_header, 0, 1, 1, 2)
+        
+        # 校验方式
+        config_layout.addWidget(QLabel('校验方式:'), 0, 3)
+        self.pid_combo_crc = QComboBox()
+        self.pid_combo_crc.addItems(['无', 'CRC16-XMODEM', 'CRC16-CCITT', 'CRC16-MODBUS', '累加和', '异或'])
+        self.pid_combo_crc.setCurrentText(self.pid_config['crc_type'])
+        config_layout.addWidget(self.pid_combo_crc, 0, 4)
+        
+        # 行数和列数
+        config_layout.addWidget(QLabel('行数:'), 1, 0)
+        self.pid_spin_rows = QSpinBox()
+        self.pid_spin_rows.setRange(1, 20)
+        self.pid_spin_rows.setValue(self.pid_config['rows'])
+        self.pid_spin_rows.valueChanged.connect(self.update_pid_table_size)
+        config_layout.addWidget(self.pid_spin_rows, 1, 1)
+        
+        config_layout.addWidget(QLabel('列数:'), 1, 2)
+        self.pid_spin_cols = QSpinBox()
+        self.pid_spin_cols.setRange(1, 20)
+        self.pid_spin_cols.setValue(self.pid_config['cols'])
+        self.pid_spin_cols.valueChanged.connect(self.update_pid_table_size)
+        config_layout.addWidget(self.pid_spin_cols, 1, 3)
+        
+        config_group.setLayout(config_layout)
+        parent_layout.addWidget(config_group)
+        
+        # PID参数表格
+        table_group = QGroupBox('PID参数表')
+        table_layout = QVBoxLayout()
+        
+        self.pid_table = QTableWidget()
+        self.pid_table.setRowCount(self.pid_config['rows'])
+        self.pid_table.setColumnCount(self.pid_config['cols'])
+        
+        # 设置表头
+        default_headers = [f'Col{i}' for i in range(self.pid_config['cols'])]
+        self.pid_table.setHorizontalHeaderLabels(default_headers)
+        
+        # 填充数据
+        for row in range(len(self.pid_config['data'])):
+            for col in range(len(self.pid_config['data'][row])):
+                value = self.pid_config['data'][row][col]
+                item = QTableWidgetItem(str(value))
+                self.pid_table.setItem(row, col, item)
+        
+        # 设置列宽自适应
+        self.pid_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.pid_table.setMinimumHeight(200)
+        
+        table_layout.addWidget(self.pid_table)
+        table_group.setLayout(table_layout)
+        parent_layout.addWidget(table_group)
+        
+        # 底部按钮区
+        button_group = QGroupBox('操作')
+        button_layout = QVBoxLayout()
+        
+        # 第一行按钮
+        row1_layout = QHBoxLayout()
+        btn_load_template = QPushButton('加载模板')
+        btn_load_template.clicked.connect(self.load_pid_template)
+        row1_layout.addWidget(btn_load_template)
+        
+        btn_export = QPushButton('导出配置')
+        btn_export.clicked.connect(self.export_pid_config)
+        row1_layout.addWidget(btn_export)
+        
+        btn_import = QPushButton('导入配置')
+        btn_import.clicked.connect(self.import_pid_config)
+        row1_layout.addWidget(btn_import)
+        button_layout.addLayout(row1_layout)
+        
+        # 第二行：发送按钮
+        btn_send = QPushButton('发送到设备')
+        btn_send.setStyleSheet('''
+            QPushButton {
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #007AFF, stop:1 #0051D5);
+                color: white;
+                font-weight: bold;
+                border: 1px solid #0051D5;
+                border-bottom: 2px solid #003DA5;
+                border-radius: 8px;
+                padding: 8px;
+                min-height: 30px;
+            }
+            QPushButton:hover {
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #0096FF, stop:1 #007AFF);
+            }
+            QPushButton:pressed {
+                background-color: #0051D5;
+                border-top: 2px solid #003DA5;
+                border-bottom: none;
+            }
+        ''')
+        btn_send.clicked.connect(self.send_pid_to_device)
+        button_layout.addWidget(btn_send)
+        
+        button_group.setLayout(button_layout)
+        parent_layout.addWidget(button_group)
+    
+    def update_pid_table_size(self):
+        """更新PID表格大小"""
+        new_rows = self.pid_spin_rows.value()
+        new_cols = self.pid_spin_cols.value()
+        
+        # 保存现有数据
+        old_data = []
+        for row in range(self.pid_table.rowCount()):
+            row_data = []
+            for col in range(self.pid_table.columnCount()):
+                item = self.pid_table.item(row, col)
+                if item:
+                    try:
+                        value = float(item.text())
+                    except:
+                        value = 0.0
+                    row_data.append(value)
+            if row_data:
+                old_data.append(row_data)
+        
+        # 调整表格大小
+        self.pid_table.setRowCount(new_rows)
+        self.pid_table.setColumnCount(new_cols)
+        
+        # 设置表头
+        headers = [f'Col{i}' for i in range(new_cols)]
+        self.pid_table.setHorizontalHeaderLabels(headers)
+        
+        # 恢复数据
+        for row in range(min(len(old_data), new_rows)):
+            for col in range(min(len(old_data[row]), new_cols)):
+                item = QTableWidgetItem(str(old_data[row][col]))
+                self.pid_table.setItem(row, col, item)
+        
+        # 填充新增的单元格
+        for row in range(self.pid_table.rowCount()):
+            for col in range(self.pid_table.columnCount()):
+                if not self.pid_table.item(row, col):
+                    self.pid_table.setItem(row, col, QTableWidgetItem('0.0'))
+    
+    def load_pid_template(self):
+        """加载PID预设模板"""
+        template_data = [
+            [2400, 150, 0.3, 0.008, 0.0, 300, 0.4, 0.012, 0.0, 2400, 0.5, 0.020, 0.0],
+            [2800, 150, 0.3, 0.008, 0.0, 300, 0.4, 0.012, 0.0, 2400, 0.5, 0.020, 0.0],
+            [3200, 150, 0.4, 0.010, 0.0, 300, 0.5, 0.012, 0.0, 3000, 0.6, 0.020, 0.0],
+            [3600, 150, 0.5, 0.010, 0.0, 300, 0.6, 0.016, 0.0, 3600, 0.8, 0.020, 0.0],
+        ]
+        
+        # 调整表格大小以匹配模板
+        self.pid_spin_rows.setValue(len(template_data))
+        self.pid_spin_cols.setValue(len(template_data[0]))
+        
+        # 填充模板数据
+        for row in range(len(template_data)):
+            for col in range(len(template_data[row])):
+                item = QTableWidgetItem(str(template_data[row][col]))
+                self.pid_table.setItem(row, col, item)
+        
+        self.log('PID模板已加载', 'SUCCESS')
+    
+    def export_pid_config(self):
+        """导出PID配置到文件"""
+        file_name = self._choose_save_file(
+            'pid_config_save_directory',
+            '导出PID配置',
+            f'pid_config_{datetime.now().strftime("%Y%m%d_%H%M%S")}.json',
+            'JSON文件 (*.json);;所有文件 (*.*)',
+        )
+        if file_name:
+            config = self.get_pid_config()
+            try:
+                with open(file_name, 'w', encoding='utf-8') as f:
+                    json.dump(config, f, indent=4, ensure_ascii=False)
+                self.log(f'PID配置已导出到: {file_name}', 'SUCCESS')
+            except Exception as e:
+                self.log(f'导出PID配置失败: {str(e)}', 'ERROR')
+    
+    def import_pid_config(self):
+        """从文件导入PID配置"""
+        file_name = self._choose_open_file(
+            'pid_config_open_file',
+            '导入PID配置',
+            '',
+            'JSON文件 (*.json);;所有文件 (*.*)',
+        )
+        if file_name:
+            try:
+                with open(file_name, 'r', encoding='utf-8') as f:
+                    config = json.load(f)
+                
+                # 加载配置
+                if 'header' in config:
+                    header_hex = ' '.join(f'{b:02X}' for b in config['header'])
+                    self.pid_edit_header.setText(header_hex)
+                
+                if 'crc_type' in config:
+                    self.pid_combo_crc.setCurrentText(config['crc_type'])
+                
+                if 'rows' in config and 'cols' in config:
+                    self.pid_spin_rows.setValue(config['rows'])
+                    self.pid_spin_cols.setValue(config['cols'])
+                
+                if 'data' in config:
+                    for row in range(min(len(config['data']), self.pid_table.rowCount())):
+                        for col in range(min(len(config['data'][row]), self.pid_table.columnCount())):
+                            value = config['data'][row][col]
+                            item = QTableWidgetItem(str(value))
+                            self.pid_table.setItem(row, col, item)
+                
+                self.log('PID配置已导入', 'SUCCESS')
+            except Exception as e:
+                self.log(f'导入PID配置失败: {str(e)}', 'ERROR')
+    
+    def get_pid_config(self):
+        """获取当前PID配置"""
+        # 读取表格数据
+        data = []
+        for row in range(self.pid_table.rowCount()):
+            row_data = []
+            for col in range(self.pid_table.columnCount()):
+                item = self.pid_table.item(row, col)
+                if item:
+                    try:
+                        value = float(item.text())
+                    except:
+                        value = 0.0
+                    row_data.append(value)
+            if row_data:
+                data.append(row_data)
+        
+        # 解析帧头
+        header_text = self.pid_edit_header.text().strip()
+        header = []
+        if header_text:
+            try:
+                header = [int(b, 16) for b in header_text.split()]
+            except ValueError:
+                header = [0xA8, 0xA8]
+        
+        return {
+            'rows': self.pid_spin_rows.value(),
+            'cols': self.pid_spin_cols.value(),
+            'header': header,
+            'crc_type': self.pid_combo_crc.currentText(),
+            'data': data
+        }
+    
+    def send_pid_to_device(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
+        """发送PID参数到设备"""
+        config = self.get_pid_config()
+        
+        # 构建数据包
+        data_bytes = bytearray()
+        
+        # 添加帧头
+        data_bytes.extend(config['header'])
+        
+        # 添加行数和列数
+        data_bytes.append(config['rows'])
+        data_bytes.append(config['cols'])
+        
+        # 添加PID参数数据（转换为float bytes）
+        for row_data in config['data']:
+            for value in row_data:
+                # 使用小端序float格式
+                data_bytes.extend(struct.pack('<f', float(value)))
+        
+        # 计算并添加校验
+        crc_type = config['crc_type']
+        if crc_type == 'CRC16-MODBUS':
+            crc = CRCCalculator.calculate_modbus_crc16(data_bytes)
+            data_bytes.extend(struct.pack('<H', crc))  # 小端序
+        elif crc_type == 'CRC16-CCITT':
+            crc = CRCCalculator.calculate_ccitt_crc16(data_bytes)
+            data_bytes.extend(struct.pack('>H', crc))  # 大端序
+        elif crc_type == 'CRC16-XMODEM':
+            crc = CRCCalculator.calculate_crc16_xmodem(data_bytes)
+            data_bytes.extend(struct.pack('>H', crc))  # 大端序
+        elif crc_type == '累加和':
+            checksum = CRCCalculator.calculate_sum_check(data_bytes)
+            data_bytes.append(checksum)
+        elif crc_type == '异或':
+            checksum = CRCCalculator.calculate_xor_check(data_bytes)
+            data_bytes.append(checksum)
+        
+        # 发送数据
+        try:
+            self.send_data_bytes(data_bytes)
+            
+            # 显示发送信息
+            hex_str = ' '.join(f'{b:02X}' for b in data_bytes)
+            self.log(f'PID参数已发送 ({len(data_bytes)}字节): {hex_str}', 'TX')
+        except Exception as e:
+            self.log(f'发送PID参数失败: {str(e)}', 'ERROR')
+    
     def create_window_menu(self):
         """创建窗口菜单用于显示/隐藏各个dock"""
         menubar = self.menuBar()
         
         # 创建数据菜单
         data_menu = menubar.addMenu('数据')
-        
         # 数据导出子菜单
         export_action = QAction('导出Excel...', self)
         export_action.setShortcut('Ctrl+E')
@@ -2888,7 +3888,7 @@ class SerialMonitorApp(QMainWindow):
         
         # 自动保存路径设置
         auto_save_path_action = QAction('设置自动保存路径...', self)
-        auto_save_path_action.setToolTip('设置超过2小时自动保存的路径')
+        auto_save_path_action.setToolTip('设置曲线分段自动保存路径（25万点或2小时）')
         auto_save_path_action.triggered.connect(self.browse_auto_save_path)
         data_menu.addAction(auto_save_path_action)
         
@@ -2949,6 +3949,28 @@ class SerialMonitorApp(QMainWindow):
         # 创建窗口菜单
         window_menu = menubar.addMenu('窗口')
         
+        # 添加所有dock窗口的显示/隐藏选项
+        if hasattr(self, 'plot_dock'):
+            window_menu.addAction(self.plot_dock.toggleViewAction())
+        if hasattr(self, 'serial_config_dock'):
+            window_menu.addAction(self.serial_config_dock.toggleViewAction())
+        if hasattr(self, 'custom_display_dock'):
+            window_menu.addAction(self.custom_display_dock.toggleViewAction())
+        if hasattr(self, 'bit_display_dock'):
+            window_menu.addAction(self.bit_display_dock.toggleViewAction())
+        if hasattr(self, 'send_dock'):
+            window_menu.addAction(self.send_dock.toggleViewAction())
+        if hasattr(self, 'data_monitor_dock'):
+            window_menu.addAction(self.data_monitor_dock.toggleViewAction())
+        if hasattr(self, 'clock_dock'):
+            window_menu.addAction(self.clock_dock.toggleViewAction())
+        if hasattr(self, 'log_dock'):
+            window_menu.addAction(self.log_dock.toggleViewAction())
+        if hasattr(self, 'pid_config_dock'):
+            window_menu.addAction(self.pid_config_dock.toggleViewAction())
+        if hasattr(self, 'rs485_upgrade_dock'):
+            window_menu.addAction(self.rs485_upgrade_dock.toggleViewAction())
+        
         # 添加各个dock的显示/隐藏动作
         window_menu.addAction(self.plot_dock.toggleViewAction())
         window_menu.addSeparator()
@@ -2976,6 +3998,10 @@ class SerialMonitorApp(QMainWindow):
         restore_action.triggered.connect(self.restore_default_layout)
         window_menu.addAction(restore_action)
         
+        recommended = window_menu.addAction("重置为推荐布局")
+        recommended.setShortcut("Ctrl+Shift+0")
+        recommended.triggered.connect(self.apply_recommended_layout)
+
         # 创建外观菜单
         appearance_menu = menubar.addMenu('外观')
         
@@ -3001,6 +4027,12 @@ class SerialMonitorApp(QMainWindow):
         
         # 创建关于菜单
         help_menu = menubar.addMenu('关于')
+
+        check_update_action = QAction('检查更新...', self)
+        check_update_action.setToolTip(f'通过 GitHub Releases 检查 {DEFAULT_REPOSITORY}')
+        check_update_action.triggered.connect(lambda: self.check_for_updates(silent=False))
+        help_menu.addAction(check_update_action)
+        help_menu.addSeparator()
         
         # 关于软件
         about_action = QAction('关于本软件', self)
@@ -3008,6 +4040,45 @@ class SerialMonitorApp(QMainWindow):
         about_action.triggered.connect(self.show_about_dialog)
         help_menu.addAction(about_action)
     
+    def apply_recommended_layout(self):
+        """重建串口工作区。保留已保存的自定义布局，直至用户保存。"""
+        self.layout_save_timer.stop()
+        self.is_restoring_layout = True
+        self.setUpdatesEnabled(False)
+        try:
+            groups = [
+                (Qt.LeftDockWidgetArea, [self.serial_config_dock, self.send_dock]),
+                (Qt.LeftDockWidgetArea, [self.custom_display_dock, self.bit_display_dock]),
+                (Qt.TopDockWidgetArea, [self.plot_dock, self.pid_config_dock, self.rs485_upgrade_dock, self.clock_dock]),
+                (Qt.BottomDockWidgetArea, [self.data_monitor_dock, self.log_dock]),
+            ]
+            for _, docks in groups:
+                for dock in docks:
+                    dock.setFloating(False)
+                    self.removeDockWidget(dock)
+            for area, docks in groups:
+                for dock in docks:
+                    self.addDockWidget(area, dock)
+                    dock.show()
+                    if dock is not docks[0]:
+                        self.tabifyDockWidget(docks[0], dock)
+                docks[0].raise_()
+            self.clock_splitter.setSizes([1, 1])
+            self._size_workspace()
+            QTimer.singleShot(0, self._size_workspace)
+        finally:
+            self.setUpdatesEnabled(True)
+            self.is_restoring_layout = False
+
+    def _size_workspace(self):
+        for dock in (self.serial_config_dock, self.custom_display_dock, self.plot_dock, self.data_monitor_dock):
+            dock.raise_()
+        sidebar = min(385, max(305, int(self.width() * .265)))
+        self.resizeDocks([self.serial_config_dock], [sidebar], Qt.Horizontal)
+        self.resizeDocks([self.serial_config_dock, self.custom_display_dock],
+                         [350, max(170, self.height() - 404)], Qt.Vertical)
+        self.resizeDocks([self.plot_dock, self.data_monitor_dock], [int(self.height()*.54), int(self.height()*.32)], Qt.Vertical)
+
     def setup_dock_signals(self):
         """设置dock窗口信号，在布局改变时保存"""
         # 连接所有dock窗口的信号
@@ -3018,7 +4089,8 @@ class SerialMonitorApp(QMainWindow):
             self.send_dock,
             self.data_monitor_dock,
             self.clock_dock,
-            self.log_dock
+            self.log_dock,
+            self.rs485_upgrade_dock,
         ]
         
         for dock in docks:
@@ -3230,8 +4302,9 @@ class SerialMonitorApp(QMainWindow):
         
         # 隐藏的配置控件（用于保存配置）
         self.combo_baudrate = QComboBox()
-        self.combo_baudrate.addItems(['2400', '4800', '9600', '14400', '19200', '38400', 
-                                      '57600', '115200', '128000', '256000', '460800', '921600'])
+        self.combo_baudrate.setEditable(True)  # 允许自定义波特率
+        self.combo_baudrate.addItems(['1200', '2400', '4800', '9600', '19200', '38400', 
+                                      '57600', '115200', '230400', '460800', '921600'])
         self.combo_baudrate.setCurrentText('115200')
         self.combo_baudrate.hide()
         
@@ -3252,7 +4325,7 @@ class SerialMonitorApp(QMainWindow):
         
         # 自动重连
         self.check_auto_reconnect = QCheckBox("自动重连")
-        layout.addWidget(self.check_auto_reconnect, 3, 0, 1, 3)
+        layout.addWidget(self.check_auto_reconnect, 3, 0, 1, 2)
         
         # 恢复默认配置按钮
         btn_restore_default = QPushButton("恢复默认配置")
@@ -3278,7 +4351,9 @@ class SerialMonitorApp(QMainWindow):
             }
         """)
         btn_restore_default.clicked.connect(self.restore_default_serial_config)
-        layout.addWidget(btn_restore_default, 4, 0, 1, 3)
+        layout.addWidget(btn_restore_default, 3, 2)
+        layout.setVerticalSpacing(5)
+        layout.setContentsMargins(6, 6, 6, 6)
         
         # 连接按钮
         self.btn_connect = QPushButton("打开串口")
@@ -3302,7 +4377,8 @@ class SerialMonitorApp(QMainWindow):
         # 曲线记录控制
         record_group = QGroupBox("曲线记录")
         record_layout = QVBoxLayout()
-        record_layout.setSpacing(5)
+        record_layout.setContentsMargins(5, 5, 5, 5)
+        record_layout.setSpacing(4)
         
         # 状态标签
         self.label_recording_status = QLabel("等待开始记录")
@@ -3779,6 +4855,8 @@ class SerialMonitorApp(QMainWindow):
         parent_layout.addWidget(group)
     
     def open_serial_params_dialog(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """打开串口参数配置对话框"""
         # 获取当前参数
         current_params = {
@@ -3792,13 +4870,21 @@ class SerialMonitorApp(QMainWindow):
         dialog = SerialParamsDialog(self, current_params)
         if dialog.exec_() == QDialog.Accepted:
             params = dialog.get_params()
-            # 更新参数
-            self.combo_baudrate.setCurrentText(params['baudrate'])
-            self.combo_databits.setCurrentText(params['databits'])
-            self.combo_stopbits.setCurrentText(params['stopbits'])
-            self.combo_parity.setCurrentText(params['parity'])
-            # 更新显示标签
-            self.update_serial_params_label()
+            if params:  # 验证通过
+                # 如果是自定义波特率，先添加到列表中（避免重复）
+                baudrate = params['baudrate']
+                existing_items = [self.combo_baudrate.itemText(i) for i in range(self.combo_baudrate.count())]
+                if baudrate not in existing_items:
+                    self.combo_baudrate.addItem(baudrate)
+                
+                # 更新参数
+                self.combo_baudrate.setCurrentText(baudrate)
+                self.combo_databits.setCurrentText(params['databits'])
+                self.combo_stopbits.setCurrentText(params['stopbits'])
+                self.combo_parity.setCurrentText(params['parity'])
+                # 更新显示标签
+                self.update_serial_params_label()
+                self.log(f'串口参数已更新: {baudrate}-{params["databits"]}-{params["parity"]}-{params["stopbits"]}')
     
     def update_serial_params_label(self):
         """更新串口参数显示标签"""
@@ -3846,11 +4932,9 @@ class SerialMonitorApp(QMainWindow):
         if not self.is_curve_recording:
             return
             
-        # 导出数据
-        self.export_to_excel()
-        
-        # 重置状态
+        self.drain_serial_data(self.serial_thread)
         self.is_curve_recording = False
+        self.export_to_excel()
         self.label_recording_status.setText("等待重新开始记录")
         self.label_recording_status.setStyleSheet("color: #666; font-size: 8pt;")
         
@@ -3860,6 +4944,8 @@ class SerialMonitorApp(QMainWindow):
 
 
     def refresh_com_ports(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """刷新COM口列表"""
         current_port = self.combo_port.currentText()
         self.combo_port.clear()
@@ -3875,6 +4961,8 @@ class SerialMonitorApp(QMainWindow):
             self.combo_port.setCurrentIndex(index)
     
     def toggle_serial(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """打开/关闭串口"""
         if self.serial_port is None or not self.serial_port.is_open:
             self.open_serial()
@@ -3910,28 +4998,40 @@ class SerialMonitorApp(QMainWindow):
                 bytesize=databits,
                 stopbits=stopbits,
                 parity=parity,
-                timeout=0.1
+                timeout=0.02,
+                dsrdtr=False,  # 禁用DSR/DTR硬件流控
+                rtscts=False   # 禁用RTS/CTS硬件流控
             )
+            
+            # 显式设置DTR和RTS为False，避免触发HC-14等模块的AT指令模式
+            self.serial_port.dtr = False
+            self.serial_port.rts = False
             
             # 启动接收线程
             self.serial_thread = SerialThread()
+            if hasattr(self.serial_port, 'set_buffer_size'):
+                try:
+                    self.serial_port.set_buffer_size(rx_size=262144)
+                except OSError:
+                    pass
             self.serial_thread.set_serial(self.serial_port)
-            self.serial_thread.data_received.connect(self.on_data_received)
+            self.serial_thread.data_received.connect(self.drain_serial_data)
             self.serial_thread.connection_lost.connect(self.on_connection_lost)
             self.serial_thread.start()
             
             # 启动绘图定时器
-            self.plot_timer.start(1000)  # 1Hz
+            self.plot_timer.start(100)  # 10 Hz
             
             self.btn_connect.setText("关闭串口")
             self.btn_connect.setStyleSheet("QPushButton { background-color: rgba(255, 59, 48, 0.9); color: white; font-weight: 600; padding: 8px; border-radius: 8px; }")
             
-            # 启动已配置的周期发送
-            for i, preset in enumerate(self.preset_commands):
-                if preset and preset.get('periodic', False) and preset.get('period', 0) > 0:
-                    # 使用round()确保精确到毫秒，避免截断误差
-                    interval_ms = round(preset['period'] * 1000)
-                    self.preset_timers[i].start(interval_ms)
+            # Bootloader 升级期间禁止其他周期命令占用 RS485 总线
+            if not self.rs485_upgrade_mode:
+                for i, preset in enumerate(self.preset_commands):
+                    if preset and preset.get('periodic', False) and preset.get('period', 0) > 0:
+                        # 使用round()确保精确到毫秒，避免截断误差
+                        interval_ms = round(preset['period'] * 1000)
+                        self.preset_timers[i].start(interval_ms)
             
         except Exception as e:
             QMessageBox.critical(self, "错误", f"打开串口失败: {str(e)}")
@@ -3939,15 +5039,16 @@ class SerialMonitorApp(QMainWindow):
     def close_serial(self):
         """关闭串口"""
         try:
-            # 显示缓冲区剩余数据
-            if len(self.rx_buffer) > 0:
+            if self.serial_thread:
+                self.serial_thread.stop()
+                self.drain_serial_data(self.serial_thread)
+                self.serial_thread = None
+            if self.rx_buffer:
                 self.add_data_to_display('RX', bytes(self.rx_buffer))
                 self.rx_buffer.clear()
             self.last_rx_time = None
-            if self.serial_thread:
-                self.serial_thread.stop()
-                self.serial_thread = None
-            
+            self.flush_rx_buffer()
+
             if self.serial_port and self.serial_port.is_open:
                 self.serial_port.close()
             
@@ -3966,10 +5067,35 @@ class SerialMonitorApp(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "错误", f"关闭串口失败: {str(e)}")
     
-    def on_data_received(self, data):
-        """接收到数据的处理"""
+    def drain_serial_data(self, thread=None):
+        if thread is None:
+            thread = self.sender()
+        if thread is not None and thread is self.serial_thread:
+            for data, received_at in thread.take_data():
+                self.on_data_received(data, received_at, thread.seconds_per_byte)
+
+    def on_data_received(self, data, received_at=None, seconds_per_byte=0):
+        """保存原始字节并解析本批完整帧。"""
+        if self.app_version_pending:
+            result = self.app_version_parser.feed(data)
+            if result:
+                model, version = result
+                self.app_version_pending = False
+                self.app_version_timer.stop()
+                self.rs485_app_version_label.setText(
+                    f'APP 运行版本: {model} / {version}'
+                )
+                self.log(f'APP 运行版本读取成功: 型号={model}, 版本={version}', 'SUCCESS')
+
         # 保存原始数据
-        self.raw_data_buffer.append(data)
+        if not self.raw_write_failed:
+            try:
+                if self.raw_data_buffer is None:
+                    self.raw_data_buffer = tempfile.TemporaryFile(mode='w+b')
+                self.raw_data_buffer.write(struct.pack('<I', len(data)) + data)
+            except OSError as error:
+                self.raw_write_failed = True
+                self.log(f"原始数据暂存失败：{error}", "ERROR")
         
         # 帧间隔处理：判断是否为新帧
         current_time = datetime.now()
@@ -3994,7 +5120,11 @@ class SerialMonitorApp(QMainWindow):
             self.rx_buffer.extend(data)
         
         self.last_rx_time = current_time
-        
+        if len(self.rx_buffer) >= 4096:
+            for offset in range(0, len(self.rx_buffer), 4096):
+                self.add_data_to_display('RX', bytes(self.rx_buffer[offset:offset + 4096]))
+            self.rx_buffer.clear()
+
         # 检查是否有自定义协议与默认协议帧头冲突（默认协议: 0xA8 0xA8）
         use_default_parser = True
         default_header = bytes([0xA8, 0xA8])
@@ -4007,45 +5137,65 @@ class SerialMonitorApp(QMainWindow):
                     use_default_parser = False
                     break
         
+        recorded = []
         # 解析数据 - 使用默认解析器（仅当没有帧头冲突时）
         if use_default_parser:
             self.parser.add_data(data)
-            results = self.parser.parse()
+            results = self.parser.parse(received_at, seconds_per_byte)
             
             for result in results:
                 # 只在曲线记录模式下添加到曲线
                 if self.is_curve_recording:
-                    self.plot_canvas.add_data(result)
+                    recorded.append(result)
                 
                 # 更新自定义显示窗口 - 默认协议
-                self.parse_custom_display_data(result['raw_frame'], protocol_name=None)
+                self.pending_display_frames[None] = result['raw_frame']
         
         # 解析数据 - 使用所有自定义协议解析器（始终执行，支持多协议并行）
         for parser in self.protocol_parsers:
             parser.add_data(data)
-            protocol_results = parser.parse()
+            protocol_results = parser.parse(received_at, seconds_per_byte)
             
             for result in protocol_results:
                 protocol_name = result['protocol_name']
                 raw_frame = result['raw_frame']
-                frame_hex = result['frame_hex']
-                
-                # 在调试日志中打印
-                self.log(f"[{protocol_name}] 接收: {frame_hex}", "INFO")
+                count, _ = self.pending_protocol_logs.get(protocol_name, (0, None))
+                self.pending_protocol_logs[protocol_name] = (count + 1, raw_frame)
                 
                 # 只在曲线记录模式下添加到曲线
                 if self.is_curve_recording:
-                    self.plot_canvas.add_data(result)
+                    recorded.append(result)
                 
                 # 更新自定义显示窗口 - 使用指定协议
-                self.parse_custom_display_data(raw_frame, protocol_name=protocol_name)
+                self.pending_display_frames[protocol_name] = raw_frame
     
+        if len(self.protocol_parsers) + use_default_parser > 1:
+            recorded.sort(key=lambda result: result['timestamp'])
+        for result in recorded:
+            self.plot_canvas.add_data(result)
+
     def on_frame_interval_changed(self, value):
         """帧间隔时间改变处理"""
         self.frame_interval_ms = value
     
     def flush_rx_buffer(self):
-        """刷新接收缓冲区，显示超时的数据帧"""
+        """合并显示更新，协议解析和曲线记录仍逐帧执行。"""
+        thread = self.serial_thread
+        if thread is not None:
+            self.drain_serial_data(thread)
+        for protocol, frame in self.pending_display_frames.items():
+            self.parse_custom_display_data(frame, protocol_name=protocol)
+        self.pending_display_frames.clear()
+        for protocol, (count, frame) in self.pending_protocol_logs.items():
+            self.log(f"[{protocol}] 接收 {count} 帧，最近一帧: {frame.hex(' ').upper()}", "INFO")
+        self.pending_protocol_logs.clear()
+        if self.serial_thread is not None:
+            poll = self.serial_thread.pressure_poll
+            stats = (poll.timeouts, poll.missing)
+            if stats != getattr(self, '_pressure_stats', (0, 0)):
+                self._pressure_stats = stats
+                if any(stats):
+                    self.log(f"压力查询累计超时 {stats[0]} 次，序号缺失 {stats[1]} 帧", "WARNING")
         if len(self.rx_buffer) > 0 and self.last_rx_time is not None:
             current_time = datetime.now()
             time_diff = (current_time - self.last_rx_time).total_seconds() * 1000  # 转为毫秒
@@ -4057,13 +5207,15 @@ class SerialMonitorApp(QMainWindow):
                 self.last_rx_time = None
     
     def on_connection_lost(self):
+        if self.sender() is not None and self.sender() is not self.serial_thread:
+            return
         """连接丢失处理"""
         # 显示缓冲区剩余数据
         if len(self.rx_buffer) > 0:
             self.add_data_to_display('RX', bytes(self.rx_buffer))
             self.rx_buffer.clear()
         self.last_rx_time = None
-        
+
         # 先记录当前串口信息和周期发送状态，再停止定时器
         if self.serial_port:
             try:
@@ -4136,6 +5288,8 @@ class SerialMonitorApp(QMainWindow):
         self.log("检测定时器已启动（100ms间隔）", "DEBUG")
     
     def check_port_recovery(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """检测串口是否恢复"""
         try:
             if not self.lost_port_info or not self.recovery_start_time:
@@ -4230,20 +5384,25 @@ class SerialMonitorApp(QMainWindow):
                 bytesize=databits,
                 stopbits=stopbits,
                 parity=parity,
-                timeout=0.1
+                timeout=0.02
             )
             
             self.log("串口已打开，启动接收线程", "DEBUG")
             
             # 启动接收线程
             self.serial_thread = SerialThread()
+            if hasattr(self.serial_port, 'set_buffer_size'):
+                try:
+                    self.serial_port.set_buffer_size(rx_size=262144)
+                except OSError:
+                    pass
             self.serial_thread.set_serial(self.serial_port)
-            self.serial_thread.data_received.connect(self.on_data_received)
+            self.serial_thread.data_received.connect(self.drain_serial_data)
             self.serial_thread.connection_lost.connect(self.on_connection_lost)
             self.serial_thread.start()
             
             # 启动绘图定时器
-            self.plot_timer.start(1000)
+            self.plot_timer.start(100)
             
             self.log(f"配置信息 = {saved_port_config}", "DEBUG")
             
@@ -4289,17 +5448,25 @@ class SerialMonitorApp(QMainWindow):
         self.lost_port_config = None
     
     def try_reconnect(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """尝试重新连接"""
         if self.serial_port is None or not self.serial_port.is_open:
             self.open_serial()
     
     def update_plot(self):
         """更新曲线显示（仅刷新界面，不记录新数据点）"""
+        thread = self.serial_thread
+        period = thread.pressure_poll.period if thread is not None else None
+        interval = 500 if period is not None and period <= 0.004 else 100
+        if self.plot_timer.isActive() and self.plot_timer.interval() != interval:
+            self.plot_timer.setInterval(interval)
         self.plot_canvas.update_plot()
+        self.plot_canvas.auto_save_and_reset()
         
         # 更新曲线记录状态显示
         if self.is_curve_recording:
-            point_count = len(self.plot_canvas.time_data)
+            point_count = self.plot_canvas.saved_points + len(self.plot_canvas.time_data)
             self.label_recording_status.setText(f"曲线记录中: {point_count} 点")
             self.label_recording_status.setStyleSheet("color: #67c23a; font-weight: bold; font-size: 9pt;")
     
@@ -4361,6 +5528,8 @@ class SerialMonitorApp(QMainWindow):
             data.append((crc >> 8) & 0xFF)
             
             # 发送数据
+            if self.rs485_upgrade_mode:
+                return
             self.serial_port.write(data)
             
             # 添加到显示区
@@ -4677,7 +5846,7 @@ class SerialMonitorApp(QMainWindow):
             display_text += f"{direction}: "
             
             if show_hex:
-                hex_str = ' '.join([f'{b:02X}' for b in data])
+                hex_str = data.hex(' ').upper()
                 display_text += hex_str
             
             if show_ascii:
@@ -4722,7 +5891,7 @@ class SerialMonitorApp(QMainWindow):
         display_text += f"{direction}: "
         
         if self.radio_hex.isChecked():
-            hex_str = ' '.join([f'{b:02X}' for b in data])
+            hex_str = data.hex(' ').upper()
             display_text += hex_str
         
         if self.radio_ascii.isChecked():
@@ -4816,6 +5985,9 @@ class SerialMonitorApp(QMainWindow):
         
         config = self.custom_displays[index]
         
+        # 获取字体大小配置，默认为8pt
+        font_size = config.get('font_size', 8)
+        
         if not config.get('enabled', True):
             self.custom_display_labels[index].setText(f"{config.get('name', f'显示{index+1}')}: 已禁用")
             self.custom_display_labels[index].setStyleSheet("""
@@ -4835,16 +6007,16 @@ class SerialMonitorApp(QMainWindow):
             name = config.get('name', f'显示{index+1}')
             unit = config.get('unit', '')
             self.custom_display_labels[index].setText(f"{name}: -- {unit}")
-            self.custom_display_labels[index].setStyleSheet("""
-                QLabel {
+            self.custom_display_labels[index].setStyleSheet(f"""
+                QLabel {{
                     background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #f0f9eb, stop:1 #e1f3d8);
                     border: 1px solid #c2e7b0;
                     border-radius: 6px;
                     padding: 3px;
-                    font-size: 7.5pt;
+                    font-size: {font_size}pt;
                     font-weight: bold;
                     color: #67c23a;
-                }
+                }}
             """)
         else:
             # 显示实时数值
@@ -4858,17 +6030,17 @@ class SerialMonitorApp(QMainWindow):
                 value_str = f"{value:.{decimals}f}"
                 
             self.custom_display_labels[index].setText(f"{name}: {value_str} {unit}")
-            self.custom_display_labels[index].setStyleSheet("""
-                QLabel {
+            self.custom_display_labels[index].setStyleSheet(f"""
+                QLabel {{
                     background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #67c23a, stop:1 #529b2e);
                     border: 1px solid #529b2e;
                     border-bottom: 2px solid #3e7523;
                     border-radius: 6px;
                     padding: 3px;
-                    font-size: 8pt;
+                    font-size: {font_size}pt;
                     font-weight: bold;
                     color: white;
-                }
+                }}
             """)
     
     def configure_bit_display(self, window_idx):
@@ -5028,6 +6200,8 @@ class SerialMonitorApp(QMainWindow):
             return 0
     
     def send_data(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """发送数据"""
         if not self.serial_port or not self.serial_port.is_open:
             QMessageBox.warning(self, "警告", "串口未打开")
@@ -5057,6 +6231,8 @@ class SerialMonitorApp(QMainWindow):
             data = self.add_crc_to_data(data, crc_type)
             
             # 发送数据
+            if self.rs485_upgrade_mode:
+                return
             self.serial_port.write(data)
             
             # 添加到显示区
@@ -5097,12 +6273,14 @@ class SerialMonitorApp(QMainWindow):
         return data
     
     def send_file(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """发送文件"""
         if not self.serial_port or not self.serial_port.is_open:
             QMessageBox.warning(self, "警告", "串口未打开")
             return
         
-        file_path, _ = QFileDialog.getOpenFileName(self, "选择文件")
+        file_path = self._choose_open_file('send_file_open_file', "选择文件")
         if not file_path:
             return
         
@@ -5110,6 +6288,8 @@ class SerialMonitorApp(QMainWindow):
             with open(file_path, 'rb') as f:
                 data = f.read()
             
+            if self.rs485_upgrade_mode:
+                return
             self.serial_port.write(data)
             self.add_data_to_display('TX', data)
             
@@ -5131,6 +6311,9 @@ class SerialMonitorApp(QMainWindow):
                 # 停止旧的定时器
                 if self.preset_timers[index].isActive():
                     self.preset_timers[index].stop()
+                    if (self.serial_thread is not None and preset_data and preset_data.get('is_hex')
+                            and ''.join(preset_data.get('command', '').split()).lower() == 'aa12'):
+                        self.serial_thread.pressure_poll.period = None
                 self.preset_commands[index] = data
             else:
                 while len(self.preset_commands) <= index:
@@ -5139,27 +6322,28 @@ class SerialMonitorApp(QMainWindow):
             
             # 更新按钮文本
             if data['name']:
+                font_size = data.get('font_size', 7)
                 self.preset_buttons[index].setText(data['name'])
-                self.preset_buttons[index].setStyleSheet("""
-                    QPushButton {
+                self.preset_buttons[index].setStyleSheet(f"""
+                    QPushButton {{
                         background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #67c23a, stop:1 #529b2e);
                         border: 1px solid #529b2e;
                         border-bottom: 2px solid #3e7523;
                         border-radius: 6px;
                         color: white;
                         font-weight: bold;
-                        font-size: 7pt;
-                        padding-left: 2px;
-                        text-align: center;
-                    }
-                    QPushButton:hover {
+                        font-size: {font_size}pt;
+                        padding: 2px 8px 2px 8px;
+                        text-align: left;
+                    }}
+                    QPushButton:hover {{
                         background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #85ce61, stop:1 #67c23a);
-                    }
-                    QPushButton:pressed {
+                    }}
+                    QPushButton:pressed {{
                         background-color: #529b2e;
                         border-top: 2px solid #3e7523;
                         border-bottom: none;
-                    }
+                    }}
                 """)
             else:
                 self.preset_buttons[index].setText(f'预设{index+1}')
@@ -5185,6 +6369,8 @@ class SerialMonitorApp(QMainWindow):
                     self.preset_timers[index].start(interval_ms)
     
     def send_preset_command(self, index):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """发送预设命令"""
         if not self.serial_port or not self.serial_port.is_open:
             # 串口未打开，停止该预设命令的周期发送
@@ -5243,6 +6429,17 @@ class SerialMonitorApp(QMainWindow):
             data = self.add_crc_to_data(data, crc_type)
             
             # 发送数据
+            if self.rs485_upgrade_mode:
+                return
+            if data == PRESSURE_QUERY and self.serial_thread is not None:
+                poll = self.serial_thread.pressure_poll
+                if self.preset_timers[index].isActive():
+                    poll.period = max(0.002, float(preset['period']))
+                    if self.preset_timers[index].interval() < 100:
+                        self.preset_timers[index].setInterval(100)
+                    return
+                if poll.period is not None or poll.pending:
+                    return
             self.serial_port.write(data)
             
             # 添加到显示区
@@ -5262,9 +6459,12 @@ class SerialMonitorApp(QMainWindow):
             QMessageBox.warning(self, "警告", "没有数据可导出")
             return
         
-        file_path, _ = QFileDialog.getSaveFileName(self, "保存Excel文件", 
-                                                   f"data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-                                                   "Excel Files (*.xlsx)")
+        file_path = self._choose_save_file(
+            'excel_save_directory',
+            "保存Excel文件",
+            f"data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+            "Excel Files (*.xlsx)",
+        )
         if not file_path:
             return
         
@@ -5276,9 +6476,12 @@ class SerialMonitorApp(QMainWindow):
     
     def export_to_image(self):
         """导出曲线截图"""
-        file_path, _ = QFileDialog.getSaveFileName(self, "保存图片", 
-                                                   f"plot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png",
-                                                   "PNG Files (*.png)")
+        file_path = self._choose_save_file(
+            'image_save_directory',
+            "保存图片",
+            f"plot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png",
+            "PNG Files (*.png)",
+        )
         if not file_path:
             return
         
@@ -5290,21 +6493,29 @@ class SerialMonitorApp(QMainWindow):
     
     def export_raw_data(self):
         """导出原始数据"""
-        if not self.raw_data_buffer:
+        if self.raw_data_buffer is None or self.raw_data_buffer.tell() == 0:
             QMessageBox.warning(self, "警告", "没有原始数据可导出")
             return
         
-        file_path, _ = QFileDialog.getSaveFileName(self, "保存原始数据", 
-                                                   f"raw_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
-                                                   "Text Files (*.txt)")
+        file_path = self._choose_save_file(
+            'raw_data_save_directory',
+            "保存原始数据",
+            f"raw_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
+            "Text Files (*.txt)",
+        )
         if not file_path:
             return
         
         try:
-            with open(file_path, 'w') as f:
-                for data in self.raw_data_buffer:
-                    hex_str = ' '.join([f'{b:02X}' for b in data])
-                    f.write(hex_str + '\n')
+            source = self.raw_data_buffer
+            try:
+                source.seek(0)
+                with open(file_path, 'w') as f:
+                    while size := source.read(4):
+                        data = source.read(struct.unpack('<I', size)[0])
+                        f.write(data.hex(' ').upper() + '\n')
+            finally:
+                source.seek(0, os.SEEK_END)
             
             QMessageBox.information(self, "成功", f"原始数据已导出到:\n{file_path}")
         except Exception as e:
@@ -5316,18 +6527,123 @@ class SerialMonitorApp(QMainWindow):
                                     QMessageBox.Yes | QMessageBox.No)
         if reply == QMessageBox.Yes:
             self.plot_canvas.clear_data()
-            self.raw_data_buffer.clear()
+            if self.raw_data_buffer is not None:
+                self.raw_data_buffer.close()
+                self.raw_data_buffer = None
+            self.raw_write_failed = False
     
+    def _remembered_dialog_path(self, key, fallback=''):
+        value = self.file_dialog_memory.get(key, '')
+        return value if isinstance(value, str) and value else fallback
+
+    def _remember_file_dialog_path(self, key, path, is_directory=False):
+        if not path:
+            return
+        normalized = os.path.abspath(path)
+        if is_directory:
+            value = normalized
+        elif os.path.isdir(normalized):
+            value = normalized
+        else:
+            value = os.path.abspath(path)
+        self.file_dialog_memory[key] = value
+        self._persist_path_preferences()
+        return value
+
+    def _choose_open_file(self, key, title, fallback='', file_filter=''):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, title, self._remembered_dialog_path(key, fallback), file_filter
+        )
+        if file_path:
+            self._remember_file_dialog_path(key, file_path)
+        return file_path
+
+    def _choose_save_file(
+        self, key, title, default_name, file_filter='', options=QFileDialog.Options()
+    ):
+        remembered = self._remembered_dialog_path(key, '')
+        if remembered and os.path.isdir(remembered):
+            initial_path = os.path.join(remembered, default_name)
+        elif remembered:
+            initial_path = os.path.join(os.path.dirname(remembered), default_name)
+        else:
+            initial_path = default_name
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, title, initial_path, file_filter, options=options
+        )
+        if file_path:
+            self._remember_file_dialog_path(
+                key, os.path.dirname(os.path.abspath(file_path)), is_directory=True
+            )
+        return file_path
+
+    def _choose_directory(self, key, title, fallback=''):
+        path = QFileDialog.getExistingDirectory(
+            self, title, self._remembered_dialog_path(key, fallback)
+        )
+        if path:
+            self._remember_file_dialog_path(key, path, is_directory=True)
+        return path
+
+    def _persist_path_preferences(self):
+        config = {}
+        config_path = os.path.abspath(self.CONFIG_FILE)
+        try:
+            if os.path.exists(config_path):
+                with open(config_path, 'r', encoding='utf-8') as file:
+                    loaded = json.load(file)
+                if not isinstance(loaded, dict):
+                    raise ValueError("配置根节点必须是对象")
+                config = loaded
+
+            config['file_dialog_memory'] = self.file_dialog_memory
+            if hasattr(self, 'plot_canvas'):
+                config['auto_save_path'] = self.plot_canvas.auto_save_path
+            if hasattr(self, 'rs485_file_edit'):
+                rs485_config = config.get('rs485_config')
+                if not isinstance(rs485_config, dict):
+                    rs485_config = {}
+                    config['rs485_config'] = rs485_config
+                rs485_config['firmware_path'] = self.rs485_file_edit.text()
+
+            os.makedirs(os.path.dirname(config_path), exist_ok=True)
+            fd, temp_path = tempfile.mkstemp(
+                prefix='.serial_config_', suffix='.tmp',
+                dir=os.path.dirname(config_path),
+            )
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as file:
+                    json.dump(config, file, indent=4, ensure_ascii=False)
+                os.replace(temp_path, config_path)
+            finally:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            return True
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            message = f"保存文件路径记忆失败: {error}"
+            if hasattr(self, 'text_log'):
+                self.log(message, "ERROR")
+            else:
+                print(message)
+            QMessageBox.warning(self, "路径记忆", message)
+            return False
+
     def browse_auto_save_path(self):
         """浏览选择自动保存路径"""
-        path = QFileDialog.getExistingDirectory(self, "选择自动保存路径", 
-                                                 self.plot_canvas.auto_save_path or os.getcwd())
+        path = self._choose_directory(
+            'curve_auto_save_directory',
+            "选择自动保存路径",
+            self.plot_canvas.auto_save_path or os.getcwd(),
+        )
         if path:
             self.plot_canvas.set_auto_save_path(path)
+            self._persist_path_preferences()
             self.log(f"自动保存路径已设置为: {path}", "SUCCESS")
             QMessageBox.information(self, "成功", f"自动保存路径已设置为:\n{path}")
     
     def save_config(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """保存业务配置（不包括窗口布局）"""
         config = {
             'port': self.combo_port.currentText(),
@@ -5355,7 +6671,15 @@ class SerialMonitorApp(QMainWindow):
             'bit_display_count': self.spin_bit_display_count.value(),  # 保存位显示数量
             'background_image': self.background_image_path,  # 保存背景图片路径
             'background_opacity': self.background_opacity,  # 保存背景透明度
-            'protocol_configs': self.protocol_configs  # 保存协议配置
+            'file_dialog_memory': self.file_dialog_memory,
+            'protocol_configs': self.protocol_configs,  # 保存协议配置
+            'pid_config': getattr(self, 'pid_config', None),  # 保存PID配置
+            'rs485_config': {
+                **self.universal_settings(),
+                'address': self.rs485_address_spin.value(),
+                'firmware_path': self.rs485_file_edit.text(),
+                'auto_reset': self.rs485_auto_reset_check.isChecked(),
+            }
         }
         
         try:
@@ -5369,6 +6693,8 @@ class SerialMonitorApp(QMainWindow):
             QMessageBox.warning(self, "错误", f"保存配置失败: {e}")
     
     def load_config(self, restore_layout=False):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """加载业务配置
         
         Args:
@@ -5380,6 +6706,14 @@ class SerialMonitorApp(QMainWindow):
         try:
             with open(self.CONFIG_FILE, 'r', encoding='utf-8') as f:
                 config = json.load(f)
+
+            path_memory = config.get('file_dialog_memory', {})
+            if isinstance(path_memory, dict):
+                self.file_dialog_memory = {
+                    key: value
+                    for key, value in path_memory.items()
+                    if isinstance(key, str) and isinstance(value, str) and value
+                }
             
             # 恢复配置
             index = self.combo_port.findText(config.get('port', ''))
@@ -5424,27 +6758,28 @@ class SerialMonitorApp(QMainWindow):
             for i, preset in enumerate(self.preset_commands):
                 if preset and i < len(self.preset_buttons):
                     if preset.get('name'):
+                        font_size = preset.get('font_size', 7)
                         self.preset_buttons[i].setText(preset['name'])
-                        self.preset_buttons[i].setStyleSheet("""
-                            QPushButton {
+                        self.preset_buttons[i].setStyleSheet(f"""
+                            QPushButton {{
                                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #67c23a, stop:1 #529b2e);
                                 border: 1px solid #529b2e;
                                 border-bottom: 2px solid #3e7523;
                                 border-radius: 6px;
                                 color: white;
                                 font-weight: bold;
-                                font-size: 7pt;
-                                padding-left: 2px;
-                                text-align: center;
-                            }
-                            QPushButton:hover {
+                                font-size: {font_size}pt;
+                                padding: 2px 8px 2px 8px;
+                                text-align: left;
+                            }}
+                            QPushButton:hover {{
                                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #85ce61, stop:1 #67c23a);
-                            }
-                            QPushButton:pressed {
+                            }}
+                            QPushButton:pressed {{
                                 background-color: #529b2e;
                                 border-top: 2px solid #3e7523;
                                 border-bottom: none;
-                            }
+                            }}
                         """)
             
             # 加载自定义显示窗口配置
@@ -5507,6 +6842,24 @@ class SerialMonitorApp(QMainWindow):
                 self.protocol_configs = config['protocol_configs']
                 self.init_protocol_parsers()
             
+            # 恢复PID配置
+            if 'pid_config' in config:
+                self.pid_config = config['pid_config']
+
+            # 恢复 RS485 Bootloader 上位机配置（仅加载文件元数据，不启动通信）
+            rs485_config = config.get('rs485_config', {})
+            if isinstance(rs485_config, dict):
+                self.restore_universal(rs485_config)
+                self.rs485_address_spin.setValue(rs485_config.get('address', 0x01))
+                self.rs485_auto_reset_check.setChecked(rs485_config.get('auto_reset', True))
+                self._preview = self._ticket = None
+                self.rs485_file_edit.clear()
+                self.rs485_firmware_label.setText("固件: 未加载")
+                self._set_rs485_controls_busy(False)
+                firmware_path = rs485_config.get('firmware_path', '')
+                if isinstance(firmware_path, str) and firmware_path.lower().endswith(".lhfw"):
+                    self._load_rs485_firmware(firmware_path, show_error=False)
+            
             # 根据参数决定是否恢复窗口布局
             if restore_layout:
                 self.load_window_layout()
@@ -5515,14 +6868,16 @@ class SerialMonitorApp(QMainWindow):
             print(f"加载配置失败: {e}")
     
     def export_config_file(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """导出配置文件"""
         try:
             # 选择保存位置
-            filename, _ = QFileDialog.getSaveFileName(
-                self,
+            filename = self._choose_save_file(
+                'config_export_directory',
                 "导出配置文件",
                 f"serial_config_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
-                "JSON文件 (*.json)"
+                "JSON文件 (*.json)",
             )
             
             if filename:
@@ -5551,11 +6906,11 @@ class SerialMonitorApp(QMainWindow):
                 return
             
             # 选择保存位置
-            filename, _ = QFileDialog.getSaveFileName(
-                self,
+            filename = self._choose_save_file(
+                'layout_export_directory',
                 "导出窗口布局",
                 f"window_layout_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
-                "JSON文件 (*.json)"
+                "JSON文件 (*.json)",
             )
             
             if filename:
@@ -5573,11 +6928,11 @@ class SerialMonitorApp(QMainWindow):
         """从文件导入窗口布局"""
         try:
             # 选择布局文件
-            filename, _ = QFileDialog.getOpenFileName(
-                self,
+            filename = self._choose_open_file(
+                'layout_import_file',
                 "导入窗口布局",
                 "",
-                "JSON文件 (*.json)"
+                "JSON文件 (*.json)",
             )
             
             if filename:
@@ -5624,15 +6979,17 @@ class SerialMonitorApp(QMainWindow):
             QMessageBox.critical(self, '错误', f'导入窗口布局失败:\n{str(e)}')
     
     def import_config_file(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
         """导入配置文件（不包含窗口布局）"""
         backup_file = None  # 初始化backup_file变量
         try:
             # 选择配置文件
-            filename, _ = QFileDialog.getOpenFileName(
-                self,
+            filename = self._choose_open_file(
+                'config_import_file',
                 "导入配置文件",
                 "",
-                "JSON文件 (*.json)"
+                "JSON文件 (*.json)",
             )
             
             if filename:
@@ -5716,11 +7073,11 @@ class SerialMonitorApp(QMainWindow):
     
     def export_log(self):
         """导出日志到文件"""
-        filename, _ = QFileDialog.getSaveFileName(
-            self, 
-            "导出日志", 
+        filename = self._choose_save_file(
+            'general_log_save_directory',
+            "导出日志",
             f"log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
-            "文本文件 (*.txt);;所有文件 (*.*)"
+            "文本文件 (*.txt);;所有文件 (*.*)",
         )
         if filename:
             try:
@@ -5810,11 +7167,11 @@ class SerialMonitorApp(QMainWindow):
         
         if clicked_button == btn_file:
             # 选择本地文件
-            filename, _ = QFileDialog.getOpenFileName(
-                self,
+            filename = self._choose_open_file(
+                'background_image_open_file',
                 "选择背景图片",
                 "",
-                "图片文件 (*.png *.jpg *.jpeg *.bmp *.gif);;所有文件 (*.*)"
+                "图片文件 (*.png *.jpg *.jpeg *.bmp *.gif);;所有文件 (*.*)",
             )
             if filename:
                 self.background_image_path = filename
@@ -5844,6 +7201,178 @@ class SerialMonitorApp(QMainWindow):
         if ok:
             self.background_opacity = value / 100.0
             self.update_background()
+
+    def check_for_updates(self, silent=False):
+        if self._update_check_job and self._update_check_job.isRunning():
+            if not silent:
+                QMessageBox.information(self, "检查更新", "正在连接 GitHub Releases，请稍候。")
+            return
+        if self._update_download_job and self._update_download_job.isRunning():
+            if not silent:
+                QMessageBox.information(self, "检查更新", "正在下载更新，请稍候。")
+            return
+
+        worker = UpdateCheckThread(HOST_VERSION, self)
+        self._update_check_job = worker
+        worker.checked.connect(
+            lambda release, current=worker: self._update_check_finished(
+                current, release, silent
+            )
+        )
+        worker.failed.connect(
+            lambda message, current=worker: self._update_check_failed(
+                current, message, silent
+            )
+        )
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _update_check_finished(self, worker, release, silent):
+        if self._update_check_job is worker:
+            self._update_check_job = None
+        if release is None:
+            if not silent:
+                QMessageBox.information(
+                    self,
+                    "检查更新",
+                    f"当前已是最新版本 V{HOST_VERSION}。",
+                )
+            return
+
+        message = (
+            f"发现新版本 V{release.version}\n\n"
+            f"发布名称：{release.name}\n"
+            f"文件大小：{release.executable.size / (1024 * 1024):.1f} MiB\n\n"
+            f"{release.notes.strip()[:600]}\n\n"
+        )
+        if not getattr(sys, "frozen", False):
+            reply = QMessageBox.question(
+                self,
+                "发现新版本",
+                message + "当前为源码运行模式，不能自动替换程序。是否打开 GitHub 下载页面？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if reply == QMessageBox.Yes:
+                QDesktopServices.openUrl(QUrl(release.html_url))
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "发现新版本",
+            message + "下载将进行 SHA-256 校验，完成后自动替换并重启。是否立即更新？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply == QMessageBox.Yes:
+            self._download_update(release)
+
+    def _update_check_failed(self, worker, message, silent):
+        if self._update_check_job is worker:
+            self._update_check_job = None
+        self.log(f"GitHub 更新检查失败: {message}", "WARNING")
+        if not silent:
+            QMessageBox.warning(
+                self,
+                "检查更新失败",
+                f"无法连接 GitHub Releases。\n\n{message}",
+            )
+
+    def _download_update(self, release):
+        if self._job:
+            QMessageBox.warning(
+                self,
+                "暂时不能更新",
+                "固件升级任务仍在运行，请等待任务结束后重试。",
+            )
+            return
+        worker = UpdateDownloadThread(release, self)
+        self._update_download_job = worker
+        progress = QProgressDialog(
+            f"正在下载 LiHua V{release.version}…",
+            "取消",
+            0,
+            0,
+            self,
+        )
+        progress.setWindowTitle("在线更新")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.canceled.connect(worker.cancel)
+        worker.progress.connect(self._update_download_progress)
+        worker.downloaded.connect(
+            lambda path, checksum, current=worker: self._update_download_finished(
+                current, release, path, checksum
+            )
+        )
+        worker.failed.connect(
+            lambda message, current=worker: self._update_download_failed(
+                current, message
+            )
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._update_progress_dialog = progress
+        progress.show()
+        worker.start()
+
+    def _update_download_progress(self, done, total):
+        progress = self._update_progress_dialog
+        if not progress:
+            return
+        if total > 0:
+            progress.setMaximum(total)
+            progress.setValue(done)
+            progress.setLabelText(
+                f"已下载 {done / (1024 * 1024):.1f} / "
+                f"{total / (1024 * 1024):.1f} MiB"
+            )
+        else:
+            progress.setMaximum(0)
+
+    def _finish_download_ui(self):
+        if self._update_progress_dialog:
+            self._update_progress_dialog.close()
+            self._update_progress_dialog.deleteLater()
+            self._update_progress_dialog = None
+
+    def _update_download_finished(self, worker, release, path, checksum):
+        if self._update_download_job is worker:
+            self._update_download_job = None
+        self._finish_download_ui()
+        if self._update_close_requested:
+            self._update_close_requested = False
+            Path(path).unlink(missing_ok=True)
+            self.close()
+            return
+        if self._job:
+            QMessageBox.warning(
+                self,
+                "更新已下载",
+                "固件升级任务正在运行，本次不会自动替换程序。",
+            )
+            Path(path).unlink(missing_ok=True)
+            return
+        try:
+            launch_self_update(Path(path), checksum)
+        except (OSError, UpdateError) as error:
+            QMessageBox.critical(self, "更新失败", f"无法启动更新程序。\n\n{error}")
+            self.log(f"启动在线更新失败: {error}", "ERROR")
+            return
+        self.log(f"已下载并校验 V{release.version}，程序即将重启", "SUCCESS")
+        self.close()
+
+    def _update_download_failed(self, worker, message):
+        if self._update_download_job is worker:
+            self._update_download_job = None
+        self._finish_download_ui()
+        if "已取消下载" not in message:
+            QMessageBox.warning(self, "下载更新失败", message)
+            self.log(f"下载更新失败: {message}", "ERROR")
+        if self._update_close_requested:
+            self._update_close_requested = False
+            self.close()
     
     def show_about_dialog(self):
         """显示关于对话框"""
@@ -5860,9 +7389,9 @@ class SerialMonitorApp(QMainWindow):
         layout.setContentsMargins(30, 30, 30, 30)
         
         # Logo图标
-        if os.path.exists('lihua_logo.png'):
+        if os.path.exists(os.path.join(ASSETS, 'lihua_logo.png')):
             logo_label = QLabel()
-            pixmap = QPixmap('lihua_logo.png')
+            pixmap = QPixmap(os.path.join(ASSETS, 'lihua_logo.png'))
             # 缩放到合适大小 (64x64)
             pixmap = pixmap.scaled(64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             logo_label.setPixmap(pixmap)
@@ -5870,7 +7399,7 @@ class SerialMonitorApp(QMainWindow):
             layout.addWidget(logo_label)
         
         # 软件名称
-        title_label = QLabel('力华亘金-上位机监控系统')
+        title_label = QLabel('LiHua Smart Control')
         title_label.setStyleSheet("""
             QLabel {
                 font-size: 18pt;
@@ -5883,10 +7412,10 @@ class SerialMonitorApp(QMainWindow):
         layout.addWidget(title_label)
         
         # 版本信息
-        version_info = """
+        version_info = f"""
 <div style="line-height: 1.8; font-size: 10pt;">
-<p><b>版本号（Version）：</b>V1.12</p>
-<p><b>发布日期：</b>2025-11-22</p>
+<p><b>版本号（Version）：</b>V{HOST_VERSION}</p>
+<p><b>发布日期：</b>{HOST_RELEASE_DATE}</p>
 <p><b>作者（Author）：</b>Liwei</p>
 <p><b>版权所有（Copyright）：</b>力华亘金科技有限公司</p>
 </div>
@@ -6226,7 +7755,7 @@ class SerialMonitorApp(QMainWindow):
                 if dialog_proto.exec_() == QDialog.Accepted:
                     data = dialog_proto.get_data()
                     if data:
-                        self.protocol_configs[current_row] = data
+                        self.protocol_configs[current_row] = {**self.protocol_configs[current_row], **data}
                         update_list()
                         self.init_protocol_parsers()
                         self.log(f"已更新协议: {data['name']}", "SUCCESS")
@@ -6259,10 +7788,169 @@ class SerialMonitorApp(QMainWindow):
         
         dialog.exec_()
     
+    def send_data_bytes(self, data_bytes):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
+        """发送字节数据到串口"""
+        if not self.serial_port or not self.serial_port.is_open:
+            raise Exception("串口未打开，请先连接串口")
+        
+        # 发送数据
+        if self.rs485_upgrade_mode:
+            return
+        self.serial_port.write(data_bytes)
+        
+        # 记录到日志
+        hex_str = ' '.join(f'{b:02X}' for b in data_bytes)
+        self.log(f"发送: {hex_str}", "TX")
+
+    # ------------------------------------------------------------------
+    # 方案 C · LHFW
+    def _load_rs485_firmware(self, file_path, show_error=True):
+        if not file_path.lower().endswith(".lhfw") or self._job:
+            return False
+        self.rs485_file_edit.setText(file_path)
+        self._preview = None
+        return self.launch("preview", file_path)
+
+    def browse_rs485_firmware(self):
+        path = self._choose_open_file(
+            'firmware_open_file',
+            "选择并验证固件包",
+            self.rs485_file_edit.text() or os.getcwd(),
+            "LHFW 固件包 (*.lhfw)",
+        )
+        if path:
+            self._load_rs485_firmware(path)
+            self._persist_path_preferences()
+
+    def probe_rs485_device(self):
+        self.launch("probe")
+
+    def read_app_version(self):
+        if getattr(self, "rs485_upgrade_mode", False):
+            return
+        if not self.serial_port or not self.serial_port.is_open:
+            QMessageBox.warning(self, "读取 APP 版本", "请先打开 APP 业务串口")
+            return
+        request = encode_app_version_request()
+        try:
+            self.app_version_parser.clear()
+            self.app_version_pending = True
+            self.app_version_timer.start(1500)
+            self.rs485_app_version_label.setText("APP 运行版本: 查询中…")
+            if self.serial_port.write(request) != len(request):
+                raise OSError("串口短写")
+            self.add_data_to_display("TX", request)
+            self.log(f"发送 APP 版本查询: {request.hex(' ').upper()}", "TX")
+        except Exception as exc:
+            self.app_version_pending = False
+            self.app_version_timer.stop()
+            self.rs485_app_version_label.setText("APP 运行版本: 查询失败")
+            self.log(f"APP 版本查询失败: {exc}", "ERROR")
+
+    def _app_version_timeout(self):
+        if not self.app_version_pending:
+            return
+        self.app_version_pending = False
+        self.rs485_app_version_label.setText(
+            "APP 运行版本: 未响应（旧 APP 或串口错误）"
+        )
+        self.log("APP 版本查询超时；旧 APP 可能不支持此命令", "WARNING")
+
+    def start_rs485_upgrade(self):
+        path = self.rs485_file_edit.text().strip()
+        if self._preview and self._preview[0] == path and path.lower().endswith(".lhfw"):
+            self.launch("upgrade", path)
+
+    def cancel_rs485_upgrade(self):
+        if self._job:
+            self._job.requestInterruption()
+            self.rs485_state_label.setText("已请求取消")
+
+    def reset_rs485_device(self):
+        if self._ticket:
+            self.launch("reset")
+
+    def _rs485_log(self, level, message):
+        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+        port = self.combo_port.currentText() if hasattr(self, 'combo_port') else ''
+        line = f'[{timestamp}] [{level}] [{port or "NO_PORT"}] {message}'
+        if hasattr(self, 'rs485_log_text'):
+            cursor = self.rs485_log_text.textCursor()
+            cursor.movePosition(QTextCursor.End)
+            cursor.insertText(line + '\n')
+            self.rs485_log_text.setTextCursor(cursor)
+            document = self.rs485_log_text.document()
+            if document.blockCount() > 3000:
+                trim_cursor = QTextCursor(document)
+                trim_cursor.movePosition(QTextCursor.Start)
+                for _ in range(100):
+                    trim_cursor.movePosition(QTextCursor.NextBlock, QTextCursor.KeepAnchor)
+                trim_cursor.removeSelectedText()
+        if hasattr(self, 'text_log'):
+            main_level = level if level in ('INFO', 'WARNING', 'ERROR', 'SUCCESS', 'DEBUG') else 'INFO'
+            self.log(f'[RS485] {message}', main_level)
+
+    def _rs485_progress_changed(self, offset, size):
+        if not hasattr(self, 'rs485_progress'):
+            return
+        percent = int(offset * 100 / size) if size else 0
+        self.rs485_progress.setValue(percent)
+        self.rs485_progress.setFormat(f'%p% ({offset}/{size} bytes ACK)')
+
+    def _set_rs485_controls_busy(self, busy):
+        if not hasattr(self, 'rs485_start_button'):
+            return
+        for control in (
+            self.entry, self.boot_speed, self.app_speed, self.app_databits,
+            self.app_parity, self.app_stopbits, self.command, self.ack,
+            self.delay, self.handoff,
+        ):
+            control.setEnabled(not busy)
+        self.rs485_address_spin.setEnabled(not busy)
+        self.rs485_browse_button.setEnabled(not busy)
+        self.rs485_auto_reset_check.setEnabled(not busy)
+        self.rs485_probe_button.setEnabled(not busy)
+        self.rs485_app_version_button.setEnabled(not busy)
+        self.rs485_link_config_toggle.setEnabled(not busy)
+        self.pack_button.setEnabled(not busy)
+        self.rs485_start_button.setEnabled(not busy and bool(self._preview))
+        self.rs485_cancel_button.setEnabled(busy)
+        self.rs485_reset_button.setEnabled((not busy) and bool(self._ticket))
+        # 升级中禁止修改串口参数或手动关闭串口。
+        if hasattr(self, 'serial_config_dock'):
+            self.serial_config_dock.setEnabled(not busy)
+
+    def export_rs485_log(self):
+        filename = self._choose_save_file(
+            'rs485_log_save_directory',
+            '导出 RS485 升级日志',
+            f'rs485_upgrade_{datetime.now().strftime("%Y%m%d_%H%M%S")}.log',
+            '日志文件 (*.log *.txt);;所有文件 (*.*)',
+        )
+        if filename:
+            try:
+                with open(filename, 'w', encoding='utf-8') as file:
+                    file.write(self.rs485_log_text.toPlainText())
+                self._rs485_log('SUCCESS', f'升级日志已导出: {filename}')
+            except Exception as error:
+                QMessageBox.critical(self, '导出失败', str(error))
+    
     def closeEvent(self, event):
         """程序关闭"""
-        # 不自动保存配置和布局，需要用户手动保存
-        
+        if self._job:
+            self.cancel_rs485_upgrade()
+            self._job.finished.connect(self.close)
+            event.ignore()
+            return
+        if self._update_download_job and self._update_download_job.isRunning():
+            self._update_close_requested = True
+            self._update_download_job.cancel()
+            event.ignore()
+            return
+        # 文件路径记忆会在选择时保存，其余业务配置和布局仍由用户手动保存
+
         # 关闭串口和定时器
         if self.serial_port and self.serial_port.is_open:
             self.close_serial()
@@ -6270,6 +7958,10 @@ class SerialMonitorApp(QMainWindow):
         # 停止恢复检测定时器
         self.stop_recovery_check()
         
+        if self.plot_canvas.save_thread is not None:
+            self.plot_canvas.save_thread.wait()
+        if self.raw_data_buffer is not None:
+            self.raw_data_buffer.close()
         event.accept()
 
 

@@ -1,0 +1,14 @@
+{
+  "product": 42,
+  "hw_min": 1,
+  "hw_max": 3,
+  "min_boot": 2,
+  "version": 5,
+  "arch": 2,
+  "partition": 1,
+  "base": 134234112,
+  "capacity": 65536,
+  "alignment": 4,
+  "ram_lo": 0,
+  "ram_hi": 0
+}
