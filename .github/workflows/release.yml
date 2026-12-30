@@ -38,7 +38,7 @@ jobs:
       - name: Verify release files
         shell: pwsh
         run: |
-          $exe = Get-Item "dist\LiHua-V3.3.1.exe"
+          $exe = Get-Item "dist\LiHua-V3.3.2.exe"
           $manifest = Get-Content "dist\SHA256SUMS.sha256" -Raw
           $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($manifest.Trim() -ne "$hash  $($exe.Name)") {
@@ -52,7 +52,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$env:GITHUB_REF_NAME" `
-            "dist\LiHua-V3.3.1.exe" `
+            "dist\LiHua-V3.3.2.exe" `
             "dist\SHA256SUMS.sha256" `
             --repo "$env:GITHUB_REPOSITORY" `
             --title "LiHua Smart Control $env:GITHUB_REF_NAME" `

@@ -25,7 +25,7 @@ if update_result is not None:
     raise SystemExit(update_result)
 
 ASSETS = os.path.dirname(os.path.abspath(__file__))
-HOST_VERSION = "3.3.1"
+HOST_VERSION = "3.3.2"
 HOST_RELEASE_DATE = "2026-12-28"
 SETTINGS = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "LiHua", "SmartControl") if getattr(sys, "frozen", False) else ""
 if SETTINGS:

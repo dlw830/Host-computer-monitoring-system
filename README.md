@@ -1,4 +1,4 @@
-# LiHua Smart Control V3.3.1 串口上位机
+# LiHua Smart Control V3.3.2 串口上位机
 
 当前源码为 V3 开发版，仅支持方案 C（Bootloader 0x0200）。制包与验包已集成在“固件打包与升级 · 方案 C”窗口。旧协议已退出当前版本，历史发布包保留。尚未完成目标板验收。下文命令均从项目根目录执行。
 
@@ -21,15 +21,15 @@
 |生成升级包|[内置制包窗口](pack_dialog.py) · [制包核心](lhfw.py) · [模拟器产品配置](examples/example_profile.json)。实际制包前替换为目标工程参数|
 |设备端移植|[boot_v2](boot_v2) 内的 lh_boot.c 和 lh_boot.h。sim.c 仅供测试|
 |运行测试|[tests](tests) · `python -B -m unittest discover -v`。未设置 LH_SIM 时跳过 C 端联调及相关界面测试|
-|构建 V3.3.1|[单文件打包脚本](build_onefile.py) · `python build_onefile.py`，输出 `dist/LiHua-V3.3.1.exe`|
+|构建 V3.3.2|[单文件打包脚本](build_onefile.py) · `python build_onefile.py`，输出 `dist/LiHua-V3.3.2.exe`|
 
 ## 单文件发布
 
-只需分发 LiHua-V3.3.1.exe。在 Windows x64 上双击运行，不需要另装 Python、Qt 或提供资源文件夹。首次启动需解压内置组件至系统临时目录。操作系统必须允许临时文件写入和执行。实际串口设备仍需 Windows 能识别对应驱动。
+只需分发 LiHua-V3.3.2.exe。在 Windows x64 上双击运行，不需要另装 Python、Qt 或提供资源文件夹。首次启动需解压内置组件至系统临时目录。操作系统必须允许临时文件写入和执行。实际串口设备仍需 Windows 能识别对应驱动。
 
 V3.2 会自动记忆各文件对话框最近使用的载入文件或保存目录，固件包与曲线自动保存路径会在选择后立即写入配置，重启后继续使用。
 
-V3.3.1 保留在线更新功能：打包版启动后自动检查 GitHub Releases，也可从“关于 → 检查更新...”手动检查。更新程序会先验证 `SHA256SUMS.sha256` 中的 SHA-256，随后用临时副本退出替换当前 EXE，并保留 `.backup` 以便失败恢复。
+V3.3.2 保留在线更新功能：打包版启动后自动检查 GitHub Releases，也可从“关于 → 检查更新...”手动检查。更新程序会先验证 `SHA256SUMS.sha256` 中的 SHA-256，随后用临时副本退出替换当前 EXE，并保留 `.backup` 以便失败恢复。
 
 EXE 版在可执行文件同级目录读取和保存 serial_config.json 与 window_layout.json，目录应可写。首次运行默认使用程序内置设置，旧配置和布局可通过菜单导入。源码运行仍使用工作目录配置。历史产物保留，不参与新版本构建。重新打包会替换同名 EXE，请先关闭运行中的版本。
 

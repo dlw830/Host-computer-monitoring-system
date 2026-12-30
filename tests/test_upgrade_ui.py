@@ -173,7 +173,7 @@ class Packaging(unittest.TestCase):
         import serial_monitor as gui
 
         app = gui.QApplication.instance() or gui.QApplication([])
-        self.assertEqual(gui.HOST_VERSION, "3.3.1")
+        self.assertEqual(gui.HOST_VERSION, "3.3.2")
         splash = gui.SplashScreenWidget()
         self.assertIsNotNone(splash.pixmap())
         with patch.object(gui.QDialog, "exec_"):

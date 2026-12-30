@@ -8,7 +8,7 @@ import sys
 def main():
     root = Path(__file__).resolve().parent
     work = root / "build" / "onefile"
-    name = "LiHua-V3.3.1"
+    name = "LiHua-V3.3.2"
     dest = root / "dist"
     args = [sys.executable, "-m", "PyInstaller", "--onefile", "--windowed",
             "--noconfirm", "--noupx", "--name", name, "--icon", str(root / "app.ico"),
